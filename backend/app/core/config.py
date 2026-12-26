@@ -30,6 +30,13 @@ class Settings(BaseSettings):
         / "policies"
     )
     frontend_dist_dir: Path = Path("frontend/dist")
+    object_storage_backend: Literal["local", "s3"] = "local"
+    object_storage_endpoint_url: str | None = None
+    object_storage_bucket: str | None = None
+    object_storage_access_key_id: SecretStr | None = None
+    object_storage_secret_access_key: SecretStr | None = None
+    object_storage_region: str = "auto"
+    object_storage_prefix: str = "starr-health-claims-copilot"
     max_upload_bytes: int = Field(default=20 * 1024 * 1024, ge=1)
     max_upload_files: int = Field(default=20, ge=1)
     max_total_upload_bytes: int = Field(default=100 * 1024 * 1024, ge=1)
@@ -70,6 +77,29 @@ class Settings(BaseSettings):
     @classmethod
     def empty_bootstrap_username_is_unset(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator(
+        "object_storage_endpoint_url",
+        "object_storage_bucket",
+        "object_storage_access_key_id",
+        "object_storage_secret_access_key",
+        mode="before",
+    )
+    @classmethod
+    def empty_object_storage_values_are_unset(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("object_storage_prefix")
+    @classmethod
+    def validate_object_storage_prefix(cls, value: str) -> str:
+        prefix = value.strip("/")
+        if (
+            not prefix
+            or "\\" in prefix
+            or any(part in {".", ".."} for part in prefix.split("/"))
+        ):
+            raise ValueError("OBJECT_STORAGE_PREFIX must be a safe object-key prefix")
+        return prefix
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -112,6 +142,18 @@ class Settings(BaseSettings):
             raise ValueError("Admin and officer bootstrap usernames must be different")
         if self.auth_cookie_samesite == "none" and not self.auth_cookie_secure:
             raise ValueError("SameSite=None authentication cookies must use Secure")
+        object_storage_values = (
+            self.object_storage_endpoint_url,
+            self.object_storage_bucket,
+            self.object_storage_access_key_id,
+            self.object_storage_secret_access_key,
+        )
+        if self.object_storage_backend == "s3" and any(
+            value is None for value in object_storage_values
+        ):
+            raise ValueError(
+                "S3 storage requires endpoint, bucket, access key ID, and secret access key"
+            )
         if self.app_environment == "production":
             signing_key = (
                 self.auth_signing_key.get_secret_value()
@@ -126,10 +168,6 @@ class Settings(BaseSettings):
                 raise ValueError("Production requires explicit TRUSTED_HOSTS")
             if any(not origin.startswith("https://") for origin in self.cors_origin_list):
                 raise ValueError("Production CORS origins must use HTTPS")
-            if not _is_absolute_path(self.upload_dir) or not _is_absolute_path(
-                self.policy_source_dir
-            ):
-                raise ValueError("Production upload and policy directories must be absolute paths")
             if not self.database_url.startswith(
                 (
                     "postgresql://",
@@ -138,11 +176,14 @@ class Settings(BaseSettings):
                 )
             ):
                 raise ValueError("Production requires a PostgreSQL DATABASE_URL")
+            if self.object_storage_backend != "s3":
+                raise ValueError("Production requires OBJECT_STORAGE_BACKEND=s3")
+            if (
+                self.object_storage_endpoint_url is None
+                or not self.object_storage_endpoint_url.startswith("https://")
+            ):
+                raise ValueError("Production object storage endpoint must use HTTPS")
         return self
-
-
-def _is_absolute_path(path: Path) -> bool:
-    return path.is_absolute() or bool(path.root)
 
 
 @lru_cache

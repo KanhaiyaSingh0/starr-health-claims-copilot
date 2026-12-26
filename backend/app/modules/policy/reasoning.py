@@ -12,9 +12,10 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings
+from backend.app.core.object_storage import ObjectStorageError
 from backend.app.db.models import PolicyClause, PolicySource
 from backend.app.modules.adjudication.models import AdjudicationResult, Plan
-from backend.app.modules.policy.ingestion import resolve_policy_source_path
+from backend.app.modules.policy.ingestion import read_policy_source_bytes
 from backend.app.modules.policy.retrieval import (
     PolicyRetrievalResult,
     retrieve_policy_clauses,
@@ -102,6 +103,8 @@ class OpenAICompatibleProvider:
 def validate_policy_citation(
     session: Session,
     citation: PolicyCitation,
+    settings: Settings | None = None,
+    source_bytes_cache: dict[str, bytes] | None = None,
 ) -> bool:
     """Check each citation against its persisted clause and the original PDF page."""
     source = session.get(PolicySource, citation.policy_source_id)
@@ -120,19 +123,28 @@ def validate_policy_citation(
         or clause.clause_text != citation.relevant_text
     ):
         return False
-    path = resolve_policy_source_path(source.source_reference)
     try:
-        if not path.is_file():
-            return False
         import hashlib
 
-        if hashlib.sha256(path.read_bytes()).hexdigest() != source.sha256:
+        if (
+            source_bytes_cache is not None
+            and source.source_reference in source_bytes_cache
+        ):
+            source_bytes = source_bytes_cache[source.source_reference]
+        else:
+            source_bytes = read_policy_source_bytes(
+                source.source_reference,
+                settings,
+            )
+            if source_bytes_cache is not None:
+                source_bytes_cache[source.source_reference] = source_bytes
+        if hashlib.sha256(source_bytes).hexdigest() != source.sha256:
             return False
-        with pymupdf.open(path) as document:
+        with pymupdf.open(stream=source_bytes, filetype="pdf") as document:
             if not 1 <= clause.page_number <= len(document):
                 return False
             return clause.clause_text in document[clause.page_number - 1].get_text("text")
-    except (OSError, pymupdf.FileDataError):
+    except (OSError, ValueError, ObjectStorageError, pymupdf.FileDataError):
         logger.warning(
             "policy_citation_source_unavailable",
             extra={
@@ -238,10 +250,16 @@ def reason_about_policy(
             provider=provider_name,
             model=settings.llm_model,
         )
+    source_bytes_cache: dict[str, bytes] = {}
     invalid_citations = [
         citation
         for citation in retrieval.citations
-        if not validate_policy_citation(session, citation)
+        if not validate_policy_citation(
+            session,
+            citation,
+            settings,
+            source_bytes_cache,
+        )
     ]
     if invalid_citations:
         logger.error(

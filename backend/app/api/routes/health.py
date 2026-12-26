@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.app.core.object_storage import ObjectStorageError, check_bucket_access
 from backend.app.db.session import get_engine
 
 router = APIRouter(tags=["health"])
@@ -30,6 +31,8 @@ def get_readiness(request: Request) -> HealthResponse:
     try:
         with get_engine(request.app.state.settings.database_url).connect() as connection:
             connection.execute(text("SELECT 1"))
-    except SQLAlchemyError as error:
+        if request.app.state.settings.object_storage_backend == "s3":
+            check_bucket_access(request.app.state.settings)
+    except (SQLAlchemyError, ObjectStorageError) as error:
         raise HTTPException(status_code=503, detail="Service is not ready") from error
     return HealthResponse(status="ready")

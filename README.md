@@ -6,11 +6,9 @@ Starr Health Claims Copilot includes multi-document claim intake, evidence-backe
 
 **Live application URL: not deployed.** The repository contains a Render Blueprint and production Docker image, but no public deployment or live smoke test has been completed. Deployment requires an authorized Render workspace, secret values, and provisioned policy PDFs. Do not treat the example hostname as live. A local image build was attempted but could not reach the unavailable Docker Engine; build the image in CI or on a host with Docker before provisioning.
 
-The recommended challenge deployment is one Singapore-region Render Docker web service (1 CPU/2 GB RAM, exactly one instance), managed PostgreSQL, and a 10 GB persistent disk for claim documents and policy sources. The image builds the React UI and serves it from FastAPI on the same origin, reducing CORS exposure. TLS is terminated by Render. One instance is intentional because job execution and SOAP session state are in-process.
+The zero-cost demonstration target is one free Render Docker web service, Neon free PostgreSQL, and a private Cloudflare R2 bucket for all uploaded claim documents and policy PDFs. The image builds the React UI and serves it from FastAPI on the same origin. Render's filesystem is treated as ephemeral; the production configuration requires S3-compatible object storage and does not fall back to local files. Render free services may spin down, so in-process jobs can be delayed or interrupted. Free-tier quotas, availability, and provider terms can change; exceeding a provider's limits may incur charges.
 
-As of 26 December 2026, Render's [published pricing](https://render.com/pricing) lists this service at $25/month, the selected 256 MB PostgreSQL tier at $6/month, and SSD disks at $0.25/GB-month. The 10 GB disk brings the indicative total to **about $33.50/month**, before taxes, bandwidth, or other charges; 36 days would be roughly $40 if prorated. Confirm the provider's current pricing and regional availability before provisioning. The small database tier is suitable only for low-volume challenge traffic.
-
-`render.yaml` requests secrets interactively (`sync: false`) and generates the signing key; it does not contain credentials. The Blueprint's officer and admin usernames are `demo-officer` and `demo-admin`; their passwords must be set in the deployment's protected secret prompts. The challenge policy PDFs are intentionally not copied into the image or Git. Place authorized copies under the persistent disk's `policies/` directory and restart the service so citations can be ingested. SOAP credentials are also supplied as deployment secrets.
+`render.yaml` requests `DATABASE_URL`, R2 credentials, and other secrets interactively (`sync: false`) and generates the signing key; it contains no credentials or paid database/disk resources. The officer and admin usernames are `demo-officer` and `demo-admin`; set their 12+ character passwords in the protected prompts. Policy PDFs are not included in Git or the image; upload them to the configured R2 policy prefix.
 
 ### Deployment environment
 
@@ -19,15 +17,19 @@ Required for production:
 | Variable | Purpose |
 |---|---|
 | `APP_ENV=production` | Enables production validation and disables API docs/debug |
-| `DATABASE_URL` | PostgreSQL SQLAlchemy URL; `postgres://` is normalized to psycopg |
+| `DATABASE_URL` | Externally supplied Neon PostgreSQL URL; `postgres://` is normalized to psycopg |
+| `OBJECT_STORAGE_BACKEND=s3` | Required in production; local storage is development/test-only |
+| `OBJECT_STORAGE_ENDPOINT_URL` | Cloudflare account S3 endpoint, using HTTPS |
+| `OBJECT_STORAGE_BUCKET` | Private R2 bucket containing claim objects and policy PDFs |
+| `OBJECT_STORAGE_ACCESS_KEY_ID`, `OBJECT_STORAGE_SECRET_ACCESS_KEY` | R2 S3 API token credentials; set only as protected deployment secrets |
+| `OBJECT_STORAGE_REGION=auto` | Cloudflare R2 signing region |
+| `OBJECT_STORAGE_PREFIX` | Prefix separating this app's `claims/` and `policies/` keys |
 | `AUTH_SIGNING_KEY` | At least 32 random characters; signs expiring sessions and evaluation status keys (status keys remain valid until key rotation) |
 | `AUTH_COOKIE_SECURE=true` | Secure, HttpOnly session cookie over HTTPS |
 | `AUTH_BOOTSTRAP_ADMIN_USERNAME`, `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | First admin account, created only if absent |
 | `AUTH_DEMO_OFFICER_USERNAME`, `AUTH_DEMO_OFFICER_PASSWORD` | Challenge officer account, created only if absent |
 | `TRUSTED_HOSTS` | Exact public hostnames accepted by the backend |
 | `CORS_ALLOWED_ORIGINS` | Explicit HTTPS origins only; same-origin UI needs no extra origin |
-| `UPLOAD_DIR` | Persistent document directory |
-| `POLICY_SOURCE_DIR` | Persistent policy PDF directory |
 
 Optional integrations:
 
@@ -44,19 +46,28 @@ For a local officer login, copy `.env.example` to `.env`, generate a private `AU
 
 The hook defaults to disabled in application settings and [.env.example](./.env.example). The Render Blueprint explicitly sets `EVALUATION_API_ENABLED=true` for challenge evaluation; change it to `false` for a deployment that should not expose the public hook.
 
-### Provision the policy PDFs
+### Configure Neon and Cloudflare R2
 
-The deployment does not seed policy files from Git or during the image build. The persistent disk is only mounted when the service runs. Copy the three authorized source PDFs from the local, Git-ignored `data/challenge_dataset/policies/` directory after the first service deployment. Render's SSH/SCP target must be copied from that service's dashboard after SSH access is enabled:
+Create a Neon PostgreSQL database and set its SSL-enabled connection string as Render's `DATABASE_URL` secret. Do not put it in the repository or Blueprint.
+
+Create a private R2 bucket and an R2 S3 API token scoped to that bucket with object read/write permissions. Set `OBJECT_STORAGE_ENDPOINT_URL` to `https://<account-id>.r2.cloudflarestorage.com`, then set the bucket and access-key values in Render's protected environment settings. Use `OBJECT_STORAGE_REGION=auto` and the Blueprint's `OBJECT_STORAGE_PREFIX`. Production startup rejects local storage or incomplete R2 configuration; readiness checks both PostgreSQL and R2 access.
+
+Startup also validates existing `documents.storage_path` and `policy_sources.source_reference` values against the configured R2 bucket and prefixes. It fails with a count-only migration error rather than treating local filesystem paths as object keys. For an existing local-backed database, keep `OBJECT_STORAGE_BACKEND=local` until a controlled offline migration is complete: back up the database and source files; upload every document to `{prefix}/claims/{claim_id}/{document_id}.{extension}` and every policy PDF under `{prefix}/policies/`; verify each R2 object's byte length and SHA-256 against its database record; then update `documents.storage_path` and `policy_sources.source_reference` in a database transaction to the verified object keys/references. Restart with S3 enabled and confirm startup validation succeeds. No automated local-to-R2 migration command is provided; do not switch a populated database before completing and verifying this procedure.
+
+The policy PDFs are not automatically seeded. With AWS CLI configured under a local profile (use `aws configure --profile starr-r2` to enter credentials interactively), upload the authorized source files from the Git-ignored directory:
 
 ```powershell
-$renderSshTarget = Read-Host "Render SSH target from the service dashboard (user@host)"
-scp -s .\data\challenge_dataset\policies\smart_policy_wording.pdf "${renderSshTarget}:/var/lib/starr/policies/smart_policy_wording.pdf"
-scp -s .\data\challenge_dataset\policies\family_policy_wording.pdf "${renderSshTarget}:/var/lib/starr/policies/family_policy_wording.pdf"
-scp -s .\data\challenge_dataset\policies\senior_policy_wording.pdf "${renderSshTarget}:/var/lib/starr/policies/senior_policy_wording.pdf"
-ssh $renderSshTarget "ls -l /var/lib/starr/policies"
+$endpoint = "https://<account-id>.r2.cloudflarestorage.com"
+$bucket = "<private-bucket-name>"
+$prefix = "starr-health-claims-copilot"
+$profile = "starr-r2"
+aws s3 cp .\data\challenge_dataset\policies\smart_policy_wording.pdf "s3://$bucket/$prefix/policies/smart_policy_wording.pdf" --endpoint-url $endpoint --region auto --profile $profile
+aws s3 cp .\data\challenge_dataset\policies\family_policy_wording.pdf "s3://$bucket/$prefix/policies/family_policy_wording.pdf" --endpoint-url $endpoint --region auto --profile $profile
+aws s3 cp .\data\challenge_dataset\policies\senior_policy_wording.pdf "s3://$bucket/$prefix/policies/senior_policy_wording.pdf" --endpoint-url $endpoint --region auto --profile $profile
+aws s3 ls "s3://$bucket/$prefix/policies/" --endpoint-url $endpoint --region auto --profile $profile
 ```
 
-Restart the service after copying. Startup ingests `*.pdf` from `/var/lib/starr/policies`; verify the Render logs show each of the three `policy_source_ingested` events. The service can start without these files, but source-backed policy citations will be unavailable until they are present and ingested. Annexure II is not among the supplied PDFs.
+Restart the Render service after upload. Startup retrieves PDFs from the R2 `policies/` prefix and stores page-level clause text and SHA-256 provenance in PostgreSQL. Verify `policy_source_ingested` events in the logs. The service can start with an empty prefix, but citations remain unavailable until the policy objects are present. Annexure II was not supplied.
 
 ## Prerequisites
 
@@ -88,15 +99,15 @@ Open `http://localhost:5173`. API documentation is at `http://localhost:8000/doc
 
 ### Container deployment
 
-The Docker image builds the frontend, runs one Uvicorn worker, disables access logs (challenge status keys are present in the poll URL), drops to a non-root account, and serves the built UI/API from one origin. Render health checks use `/readyz`, which verifies database connectivity; `/health` is a liveness-only response. Use the checked-in `render.yaml` Blueprint as a starting point and review its secret prompts before provisioning.
+The Docker image builds the frontend, runs one Uvicorn worker, disables access logs (challenge status keys are present in the poll URL), drops to a non-root account, and serves the built UI/API from one origin. It has no persistent-volume setup. Temporary local files are used only while validating uploads and processing OCR; originals are stored in R2. Render health checks use `/readyz`, which verifies PostgreSQL and configured object-store access; `/health` is a liveness-only response. Use the checked-in `render.yaml` Blueprint and supply the external Neon/R2 settings.
 
 The SQLAlchemy startup initializer creates tables for a new deployment and bootstraps configured users. It is **not a schema migration system**; before a long-lived upgrade path, adopt Alembic and test forward migrations. PostgreSQL is required by production settings. SQLite is only for local development.
 
-Claim files and policy sources must be on persistent storage. The Render Blueprint mounts the service disk at `/var/lib/starr`; the Postgres database stores claim, extraction, fraud, adjudication, policy-citation, user, and core-submission records. The application currently processes jobs in-process and keeps SOAP tokens in memory. Do not scale beyond one instance or worker without moving jobs to a durable queue and coordinating SOAP sessions.
+Neon PostgreSQL stores claim, extraction, fraud, adjudication, policy-citation, user, and core-submission records. R2 stores claim originals and policy PDFs. The local filesystem backend is available only for development/tests; production startup refuses it. The application still processes jobs in-process and keeps SOAP tokens in memory. Keep one instance/worker; free-service restarts can interrupt jobs. Durable queueing and coordinated SOAP sessions are future reliability work.
 
 ## Database and configuration
 
-Copy `.env.example` to `.env` to override settings. SQLite defaults to `storage/starr_claims.db`; uploads are stored under `storage/uploads/`. Tables are initialized with SQLAlchemy `create_all`. `DATABASE_URL` can point to PostgreSQL. The evaluation API is disabled unless `EVALUATION_API_ENABLED=true`.
+Copy `.env.example` to `.env` to override local settings. SQLite defaults to `storage/starr_claims.db`; with `OBJECT_STORAGE_BACKEND=local`, uploads and policies use `UPLOAD_DIR` and `POLICY_SOURCE_DIR`. Production requires an external PostgreSQL `DATABASE_URL` and `OBJECT_STORAGE_BACKEND=s3`. Tables are initialized with SQLAlchemy `create_all`. The evaluation API is disabled unless `EVALUATION_API_ENABLED=true`.
 
 The challenge dataset under `data/` is excluded from Git. Dataset inventory is documented in [docs/dataset-inspection.md](./docs/dataset-inspection.md), and policy interpretation is in [docs/policy-rules-analysis.md](./docs/policy-rules-analysis.md).
 
@@ -161,6 +172,8 @@ The supplied policies and dataset do not map `policy_number` to a policy plan or
 The three supplied policy PDFs are ingested at database initialization. The service stores each source filename/reference, SHA-256 digest, policy name/UIN, page count, ingestion status/warnings, and extracted clause text with its clause/section number and original PDF page. Startup ingestion is idempotent for an unchanged source file. An unextractable page or clause is reported as a warning; no missing wording is synthesized.
 
 Clause lookup uses keyword-overlap retrieval, constrained to the explicitly selected plan or policy identifier. The challenge `policy_number` is opaque and is never mapped to Smart, Family, or Senior by inference. The supplied Family and Senior wording share UIN `STHHLIP26001V06`; requests using that UIN without an explicit plan return an ambiguity/review outcome. Every returned citation is checked against its stored record, file hash, page, clause number, and exact text in the source PDF.
+
+Policy PDFs are limited to 25 MiB in both local and R2 storage. Citation verification reuses each source's bytes for the duration of one reasoning operation, while rechecking its digest and cited page text. Claim objects are size-limited on download and checked against their recorded upload size and SHA-256 before OCR.
 
 `POST /api/claims/{claim_id}/adjudicate` and the existing structured `AdjudicationRequest` form of `POST /api/eval/claims` return a separate top-level `policy_reasoning` object on the adjudication run. It includes a status, explanation, source-verified citations, supporting claim facts, missing information, and review/query indicators. Policy reasoning is persisted separately from the deterministic result. The asynchronous challenge request (`claim_id`, `policy_number`, `files`, `network`) and its GET status/result contract are unchanged.
 
@@ -276,7 +289,7 @@ npm run build
 
 Unit tests use synthetic claims. The local challenge dataset is only required for the gold-set audit.
 
-Latest final local verification: **170 backend tests passed** with one Starlette/httpx deprecation warning; frontend TypeScript check/build, Python compilation, `git diff --check`, high-confidence secret scan, Render YAML parse/structural checks, and production settings/app-factory checks passed. Actual PostgreSQL-backed startup and a Docker image build remain unverified (no local Docker Engine or provisioned database). This is not a Render Blueprint validation or public deployment smoke test; the app is not deployed.
+Storage-hardening verification: **189 backend tests passed** with one Starlette/httpx deprecation warning; frontend typecheck/build, Python compilation, Render YAML validation, and `git diff --check` passed. Tests use mocked S3 behavior. Actual Cloudflare R2/Neon connectivity, PostgreSQL-backed startup, a Docker image build, and public deployment remain unverified.
 
 ## AI usage disclosure
 

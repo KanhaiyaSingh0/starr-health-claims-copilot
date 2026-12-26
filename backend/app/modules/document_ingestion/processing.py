@@ -1,12 +1,17 @@
 """Persistent background job runner for document classification and extraction."""
 
+import hashlib
 import logging
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import Settings
+from backend.app.core.object_storage import ObjectTooLargeError, download_file
 from backend.app.db.models import (
     Claim,
     Document,
@@ -24,6 +29,23 @@ from backend.app.modules.ocr_classification.ocr import (
 )
 
 logger = logging.getLogger(__name__)
+_HASH_CHUNK_SIZE = 64 * 1024
+
+
+class DocumentIntegrityError(ValueError):
+    """A stored document does not match its upload metadata."""
+
+
+class DocumentSizeMismatchError(DocumentIntegrityError):
+    """A stored document size differs from its upload metadata."""
+
+
+class DocumentHashMismatchError(DocumentIntegrityError):
+    """A stored document hash differs from its upload hash."""
+
+
+class DocumentTooLargeError(DocumentIntegrityError):
+    """A stored document exceeds the configured upload size limit."""
 
 
 def _resolve_storage_path(settings: Settings, relative_path: str) -> Path:
@@ -34,6 +56,69 @@ def _resolve_storage_path(settings: Settings, relative_path: str) -> Path:
     return candidate
 
 
+@contextmanager
+def _materialize_document(settings: Settings, storage_path: str) -> Iterator[Path]:
+    if settings.object_storage_backend == "local":
+        path = _resolve_storage_path(settings, storage_path)
+        if not path.is_file():
+            raise FileNotFoundError("Stored document is unavailable")
+        yield path
+        return
+
+    expected_prefix = f"{settings.object_storage_prefix}/claims/"
+    if not storage_path.startswith(expected_prefix):
+        raise ValueError("Stored document key is outside the claim prefix")
+    temporary = tempfile.NamedTemporaryFile(
+        prefix="starr-document-",
+        suffix=Path(storage_path).suffix,
+        delete=False,
+    )
+    path = Path(temporary.name)
+    temporary.close()
+    try:
+        try:
+            download_file(
+                settings,
+                storage_path,
+                path,
+                max_bytes=settings.max_upload_bytes,
+            )
+        except ObjectTooLargeError as error:
+            raise DocumentTooLargeError(
+                "Stored document exceeds the configured upload size limit"
+            ) from error
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _verify_document_integrity(
+    path: Path,
+    *,
+    expected_size: int,
+    expected_sha256: str,
+    max_bytes: int,
+) -> None:
+    actual_size = path.stat().st_size
+    if actual_size > max_bytes:
+        raise DocumentTooLargeError(
+            "Stored document exceeds the configured upload size limit"
+        )
+    if actual_size != expected_size:
+        raise DocumentSizeMismatchError(
+            "Stored document size does not match upload metadata"
+        )
+
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(_HASH_CHUNK_SIZE):
+            digest.update(chunk)
+    if digest.hexdigest() != expected_sha256:
+        raise DocumentHashMismatchError(
+            "Stored document SHA-256 does not match the upload hash"
+        )
+
+
 def process_document(
     session: Session,
     document: Document,
@@ -41,11 +126,14 @@ def process_document(
     ocr: RapidOCREngine,
 ) -> None:
     """Classify one stored document and persist page-provenanced fields."""
-    path = _resolve_storage_path(settings, document.storage_path)
-    if not path.is_file():
-        raise FileNotFoundError("Stored document is unavailable")
-
-    pages = extract_document_pages(path, ocr)
+    with _materialize_document(settings, document.storage_path) as path:
+        _verify_document_integrity(
+            path,
+            expected_size=document.file_size,
+            expected_sha256=document.sha256,
+            max_bytes=settings.max_upload_bytes,
+        )
+        pages = extract_document_pages(path, ocr)
     full_text = "\n".join(page.text for page in pages)
     classification = classify_document(
         full_text,
@@ -95,7 +183,10 @@ def _fail_document(
     if document is None or job is None:
         return
 
-    message = f"{type(error).__name__}: document processing failed"
+    if isinstance(error, DocumentIntegrityError):
+        message = f"{type(error).__name__}: {error}"
+    else:
+        message = f"{type(error).__name__}: document processing failed"
     document.status = "failed" if terminal else "queued"
     document.error_message = message[:500]
     if terminal and not any(item["document_id"] == document.id for item in job.errors):

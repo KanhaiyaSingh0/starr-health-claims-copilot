@@ -29,6 +29,7 @@ from backend.app.modules.adjudication.schemas import (
 from backend.app.modules.document_ingestion.processing import process_job
 from backend.app.modules.document_ingestion.storage import (
     StagedDocument,
+    inspect_claim_persistence,
     remove_staged_documents,
     store_upload,
 )
@@ -191,6 +192,7 @@ def process_evaluation_submission(
     factory = get_session_factory(settings.database_url)
     staged: list[StagedDocument] = []
     documents_persisted = False
+    job_id = ""
     with factory() as session:
         submission = session.get(EvaluationSubmission, submission_id)
         if submission is None or submission.status != "queued":
@@ -222,7 +224,7 @@ def process_evaluation_submission(
                 settings,
             )
             if document.sha256 in digests:
-                remove_staged_documents([document])
+                remove_staged_documents([document], settings)
                 raise ValueError("Evaluation request contains duplicate file content")
             digests.add(document.sha256)
             staged.append(document)
@@ -251,7 +253,22 @@ def process_evaluation_submission(
         with factory() as session:
             session.add(claim)
             session.add(job)
-            session.commit()
+            try:
+                session.commit()
+            except Exception:
+                session.rollback()
+                persistence = inspect_claim_persistence(
+                    session,
+                    ingestion_claim_id,
+                    job_id,
+                    staged,
+                )
+                if persistence != "committed":
+                    raise
+                logger.warning(
+                    "evaluation_persistence_commit_acknowledgement_lost",
+                    extra={"submission_id": submission_id},
+                )
         documents_persisted = True
 
         process_job(job_id, settings)
@@ -287,7 +304,30 @@ def process_evaluation_submission(
             session.commit()
     except Exception as error:
         if not documents_persisted:
-            remove_staged_documents(staged)
+            try:
+                with factory() as verification_session:
+                    persistence = inspect_claim_persistence(
+                        verification_session,
+                        ingestion_claim_id,
+                        job_id,
+                        staged,
+                    )
+            except Exception as verification_error:
+                persistence = "incomplete"
+                logger.error(
+                    "evaluation_persistence_outcome_unknown",
+                    extra={
+                        "submission_id": submission_id,
+                        "error_type": type(verification_error).__name__,
+                    },
+                )
+            if persistence == "absent":
+                remove_staged_documents(staged, settings)
+            else:
+                logger.error(
+                    "evaluation_persistence_outcome_incomplete_objects_preserved",
+                    extra={"submission_id": submission_id},
+                )
         logger.error(
             "challenge_evaluation_processing_failed",
             extra={"submission_id": submission_id, "error_type": type(error).__name__},

@@ -25,7 +25,8 @@ from backend.app.modules.document_ingestion.storage import (
     FileValidationError,
     StagedDocument,
     UploadTooLargeError,
-    remove_staged_documents,
+    inspect_claim_persistence,
+    remove_staged_documents_async,
     store_upload,
 )
 from backend.app.schemas.claims import (
@@ -178,10 +179,10 @@ async def _stage_uploads(
             )
         return staged
     except HTTPException:
-        remove_staged_documents(staged)
+        await remove_staged_documents_async(staged, settings)
         raise
     except Exception:
-        remove_staged_documents(staged)
+        await remove_staged_documents_async(staged, settings)
         raise
 
 
@@ -228,7 +229,33 @@ async def create_claim(
         db.commit()
     except IntegrityError as error:
         db.rollback()
-        remove_staged_documents(staged)
+        try:
+            persistence = inspect_claim_persistence(
+                db,
+                claim_id,
+                job_id,
+                staged,
+            )
+        except Exception as verification_error:
+            persistence = "incomplete"
+            logger.error(
+                "claim_persistence_outcome_unknown",
+                extra={"error_type": type(verification_error).__name__},
+            )
+        if persistence == "committed":
+            logger.warning("claim_persistence_commit_acknowledgement_lost")
+            background_tasks.add_task(process_job, job_id, settings)
+            return ClaimCreated(
+                claim_id=claim_id,
+                status="queued",
+                job_id=job_id,
+                document_ids=[item.document_id for item in staged],
+                status_url=f"/api/jobs/{job_id}",
+            )
+        if persistence == "absent":
+            await remove_staged_documents_async(staged, settings)
+        else:
+            logger.error("claim_persistence_outcome_incomplete_objects_preserved")
         logger.warning(
             "duplicate_document_upload_rejected",
             extra={"claim_id": claim_id},
@@ -239,7 +266,33 @@ async def create_claim(
         ) from error
     except Exception as error:
         db.rollback()
-        remove_staged_documents(staged)
+        try:
+            persistence = inspect_claim_persistence(
+                db,
+                claim_id,
+                job_id,
+                staged,
+            )
+        except Exception as verification_error:
+            persistence = "incomplete"
+            logger.error(
+                "claim_persistence_outcome_unknown",
+                extra={"error_type": type(verification_error).__name__},
+            )
+        if persistence == "committed":
+            logger.warning("claim_persistence_commit_acknowledgement_lost")
+            background_tasks.add_task(process_job, job_id, settings)
+            return ClaimCreated(
+                claim_id=claim_id,
+                status="queued",
+                job_id=job_id,
+                document_ids=[item.document_id for item in staged],
+                status_url=f"/api/jobs/{job_id}",
+            )
+        if persistence == "absent":
+            await remove_staged_documents_async(staged, settings)
+        else:
+            logger.error("claim_persistence_outcome_incomplete_objects_preserved")
         logger.error(
             "claim_upload_persistence_failed",
             extra={"claim_id": claim_id, "error_type": type(error).__name__},

@@ -4,9 +4,18 @@
 
 ### Deployment target (prepared, not deployed)
 
-`Dockerfile` builds a single OCI image in two stages: Node compiles the Vite/React UI, then Python runs FastAPI and serves that UI from the same origin. `render.yaml` describes one Singapore Render web instance, managed PostgreSQL, and a 10 GB persistent service disk mounted at `/var/lib/starr`. Provider TLS fronts the web process. The image uses one Uvicorn worker and disables access logging because the public evaluation status link contains an unguessable bearer key. No deployment URL exists until an operator provisions the Blueprint and confirms all secret prompts.
+`Dockerfile` builds a single OCI image in two stages: Node compiles the Vite/React UI, then Python runs FastAPI and serves that UI from the same origin. `render.yaml` describes one Singapore Render free web instance; it provisions no database or disk. Operators supply Neon PostgreSQL through `DATABASE_URL` and private Cloudflare R2 S3-compatible credentials through protected environment variables. No deployment URL exists until an operator provisions these services and confirms secrets.
 
-Persistent records live in PostgreSQL; claim documents and authorized policy PDFs live on the mounted disk. The image intentionally excludes the ignored challenge dataset and policy PDFs; there is no automatic seed step. After first deploy, transfer the three PDFs to `/var/lib/starr/policies` using the Render service's SSH/SCP target, then restart to ingest citations. Exact PowerShell commands and source filenames are documented in README. SQLite and relative local storage are development-only.
+Persistent records live in Neon PostgreSQL. Claim originals and authorized policy PDFs live in R2 under separate `claims/` and `policies/` prefixes. The application uses the local filesystem only for development/tests and short-lived upload/OCR staging; production settings require the S3 backend and never silently fall back to Render's ephemeral filesystem. The image excludes the challenge dataset and policy PDFs. Upload policy PDFs to R2 and restart to ingest their text, page provenance, source URI, and SHA-256. SQLite and local file storage are development-only.
+
+### Object-storage flow
+
+- Claim uploads retain their existing validation, size limits, SHA-256 calculation, and database records. In S3 mode, validated bytes are uploaded off the async event loop to a generated `{prefix}/claims/{claim_id}/{document_id}.{ext}` key; only a short-lived local staging file is used.
+- OCR downloads the object to a bounded temporary file, verifies its recorded byte length and SHA-256 before extraction, then removes that temporary copy. The original remains in R2 across Render restarts. Failed R2 operations never fall back to local persistence.
+- Startup validates existing document and policy-source references before processing. Local paths or object references outside the configured bucket/prefix fail startup with counts only; operators must migrate and verify existing rows before switching a populated database from local storage to S3.
+- Startup lists PDFs under `{prefix}/policies/`, reads each object with a 25 MiB maximum, and persists extracted clauses, page numbers, source URI, and content hash in PostgreSQL. Citation validation reuses source bytes within one reasoning operation while verifying the source hash and exact cited-page text.
+- Failed staged-object cleanup attempts every key and logs sanitized per-object failures. Database commit exceptions are checked against persisted claim/job/document records; objects are preserved whenever persistence is confirmed, partial, or cannot be verified.
+- R2 access uses explicit endpoint, bucket, region, and credentials with bounded SDK timeouts/retries. `/readyz` checks bucket access. An empty policy prefix is reported; no policy clauses are fabricated or loaded from a local production path.
 
 Tables are initialized with SQLAlchemy `create_all` during startup, and configured bootstrap accounts are inserted only when the username is absent. This supports a fresh pilot schema and creation of the new user table; it is not a migration system. Schema evolution for a persistent deployment requires Alembic migrations.
 
@@ -19,7 +28,7 @@ Document jobs, public evaluation jobs, login throttling, and SOAP tokens remain 
 - Mutating authenticated requests require a matching CSRF cookie/header. `CORS_ALLOWED_ORIGINS` accepts only explicit origins, and production additionally requires HTTPS origins and exact trusted hosts. Response validation errors omit submitted values; unexpected errors return a generic 500 without a stack trace.
 - Officer routes: claim upload/list/detail/documents, processing-job status, fraud review, adjudication, and officer-confirmed SOAP submission/reconciliation.
 - Admin routes: create/list/disable demo users, view sanitized configuration, and reset user passwords. Admins do not gain claim access merely by having the admin role.
-- `/health` (liveness) and `/readyz` (database readiness) are public and return no configuration values. Production disables interactive OpenAPI docs.
+- `/health` (liveness) and `/readyz` (database and object-store readiness) are public and return no configuration values. Production disables interactive OpenAPI docs.
 - When enabled, `POST /api/eval/claims` remains public by challenge contract. A response's `status_url` includes a signed per-submission status key; querying by claim ID without it returns 404. Disable `EVALUATION_API_ENABLED` when public evaluation is not required and submit synthetic data only.
 - Login failures are rate-limited in memory (eight failures per client per 15 minutes). This is defense in depth for the pinned single-instance pilot, not a shared/distributed rate limiter.
 
@@ -27,7 +36,7 @@ Document jobs, public evaluation jobs, login throttling, and SOAP tokens remain 
 
 ### Operational health
 
-`/health` confirms the process responds. `/readyz` returns ready only after startup initialization and a `SELECT 1` against the configured database. The container and Render service use `/readyz` for health checks. FastAPI uses `debug=False`; production hides API docs and sanitizes unexpected and validation errors.
+`/health` confirms the process responds. `/readyz` returns ready only after startup initialization, a `SELECT 1` against PostgreSQL, and an R2 bucket access check. The container and Render service use `/readyz` for health checks. FastAPI uses `debug=False`; production hides API docs and sanitizes unexpected and validation errors.
 
 ## Application components
 
@@ -35,7 +44,7 @@ Document jobs, public evaluation jobs, login throttling, and SOAP tokens remain 
 frontend/                         React + TypeScript claims/officer workbench
 backend/app/
   api/routes/                     Ingestion, jobs, health, claim adjudication, eval
-  core/                           Environment settings
+  core/                           Environment settings and S3-compatible object access
   db/                             SQLAlchemy models/session/initialization
   modules/
     document_ingestion/           Upload validation, storage, background jobs
@@ -69,7 +78,7 @@ scripts/                          Gold-set and M7 synthetic evaluation
 docs/                             Dataset and policy-source analysis
 ```
 
-SQLite is the local default, SQLAlchemy models are PostgreSQL-compatible, and SQLAlchemy `create_all` initializes tables. Document-page, adjudication-audit, evaluation-submission, and fraud-finding tables are additive. This project does not yet have schema migrations.
+SQLite and local file storage are the development defaults; production requires externally supplied PostgreSQL and S3-compatible object storage. SQLAlchemy `create_all` initializes tables. Document-page, adjudication-audit, evaluation-submission, and fraud-finding tables are additive. This project does not yet have schema migrations.
 
 ## Adjudication flow
 
@@ -102,9 +111,9 @@ SQLite is the local default, SQLAlchemy models are PostgreSQL-compatible, and SQ
 
 ## Policy source and reasoning flow
 
-1. `db.session.initialize_database` creates additive policy tables and calls `policy/ingestion.py`. The importer reads the three local PDFs using PyMuPDF, hashes each file, captures per-page text, splits recognized numbered clauses, and stores the source filename/reference, UIN, explicit plan name, exact clause text, heading, and page. An unchanged source is skipped on subsequent startup. Missing text, unrecognized clauses, and the absent Annexure II are recorded as source warnings rather than invented content.
+1. `db.session.initialize_database` creates additive policy tables and calls `policy/ingestion.py`. The importer reads local PDFs in development or lists and fetches PDFs from the configured R2 policy prefix in production. It hashes each file, captures per-page text, splits recognized numbered clauses, and stores the source filename/reference, UIN, explicit plan name, exact clause text, heading, and page. An unchanged source is skipped on subsequent startup. Missing text, unrecognized clauses, and the absent Annexure II are recorded as source warnings rather than invented content.
 2. `policy/retrieval.py` requires an explicit plan or policy identifier and ranks clauses by keyword overlap plus clause references from deterministic calculations. A shared identifier without a plan (Family/Senior UIN) and an unsupported question return no inferred policy mapping and require review. Challenge `policy_number` values are not treated as UINs.
-3. Before any result is returned to the caller, `policy/reasoning.py` verifies source record metadata, file hash, PDF page, and exact stored clause text. Citation fields are populated from database records, never from model output.
+3. Before any result is returned to the caller, `policy/reasoning.py` verifies source record metadata, fetches the referenced local/R2 PDF, and checks its hash, page, and exact stored clause text. Citation fields are populated from database records, never from model output.
 4. LLM interpretation is opt-in (`POLICY_REASONING_ENABLED=false` by default) and uses a configured OpenAI-compatible chat-completions endpoint. The response must match a strict Pydantic schema; clause IDs must exist in retrieved citations, supporting fact IDs must exist in the supplied payload, and generated section/clause references must be in the retrieved set. Invalid output becomes an explicit review result.
 5. Direct patient, hospital, member, and policy-number identifiers are excluded from external provider payloads. Other claim facts such as dates, diagnosis, age, and financial data may be sent when an external provider is explicitly enabled; deployments must use an approved endpoint for that information.
 6. `AdjudicationRun.result` continues to hold the deterministic calculation. The separate `PolicyReasoningRecord` is linked to that run, and structured adjudication responses expose it as a separate top-level `policy_reasoning` object. The async challenge-hook status/result response is unchanged.
@@ -138,7 +147,7 @@ The source policy rule transcription and unresolved points are in [docs/policy-r
 - OCR output is not authoritative. Missing/core facts and uncertain document flags block automatic payable values.
 - Fraud findings are suspicious signals only and do not determine adjudication or fraud status.
 - Annexure II was not present; day-care eligibility must be explicitly verified.
-- Policy ingestion/retrieval and citations require the local source PDFs. Keyword retrieval and clause splitting are heuristic; the system does not perform independent legal-entailment verification of generated prose.
+- Policy ingestion/retrieval and citations require the authorized source PDFs in the selected backend (local for development, R2 for production). Keyword retrieval and clause splitting are heuristic; the system does not perform independent legal-entailment verification of generated prose.
 - Challenge `policy_number` values are not mapped to policy plans by the supplied index.
 - Background processing remains in-process and does not automatically recover interrupted jobs.
 - Officer authentication/authorization is implemented. Durable distributed job processing, coordinated cross-process SOAP sessions, and public deployment are not implemented. The SOAP adapter and explicit core-submission workflow are implemented for the challenge sandbox.

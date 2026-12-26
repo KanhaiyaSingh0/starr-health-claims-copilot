@@ -213,18 +213,24 @@ def test_cors_allows_only_configured_origin(client_factory) -> None:
         assert "access-control-allow-origin" not in rejected.headers
 
 
-def test_production_settings_use_persistent_paths_and_postgres_driver() -> None:
+def test_production_settings_use_external_database_and_object_storage() -> None:
     settings = Settings(
         app_environment="production",
         database_url="postgres://user:password@localhost/starr",
         upload_dir="/srv/starr/uploads",
         policy_source_dir="/srv/starr/policies",
+        object_storage_backend="s3",
+        object_storage_endpoint_url="https://example.r2.cloudflarestorage.com",
+        object_storage_bucket="claims",
+        object_storage_access_key_id="test-access-key",
+        object_storage_secret_access_key="test-secret-key",
         auth_signing_key="s" * 48,
         auth_cookie_secure=True,
         trusted_hosts="claims.example.test",
         cors_allowed_origins="https://claims.example.test",
     )
     assert settings.database_url.startswith("postgres://")
+    assert settings.object_storage_backend == "s3"
     engine = get_engine(settings.database_url)
     assert engine.dialect.driver == "psycopg"
     engine.dispose()
@@ -236,6 +242,11 @@ def test_production_bootstrap_fails_without_an_active_admin() -> None:
         database_url="postgresql://user:pass@localhost/starr",
         upload_dir="/srv/starr/uploads",
         policy_source_dir="/srv/starr/policies",
+        object_storage_backend="s3",
+        object_storage_endpoint_url="https://example.r2.cloudflarestorage.com",
+        object_storage_bucket="claims",
+        object_storage_access_key_id="test-access-key",
+        object_storage_secret_access_key="test-secret-key",
         auth_signing_key="s" * 48,
         auth_cookie_secure=True,
         trusted_hosts="claims.example.test",
@@ -246,3 +257,16 @@ def test_production_bootstrap_fails_without_an_active_admin() -> None:
         with pytest.raises(RuntimeError, match="active admin"):
             bootstrap_configured_users(session, settings)
     engine.dispose()
+
+
+def test_production_rejects_local_object_storage() -> None:
+    with pytest.raises(ValueError, match="OBJECT_STORAGE_BACKEND=s3"):
+        Settings(
+            app_environment="production",
+            database_url="postgresql://user:pass@localhost/starr",
+            object_storage_backend="local",
+            auth_signing_key="s" * 48,
+            auth_cookie_secure=True,
+            trusted_hosts="claims.example.test",
+            cors_allowed_origins="https://claims.example.test",
+        )

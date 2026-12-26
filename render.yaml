@@ -24,7 +24,7 @@ services:
       - key: OBJECT_STORAGE_SECRET_ACCESS_KEY
         sync: false
       - key: OBJECT_STORAGE_REGION
-        value: auto
+        value: us-east-2
       - key: OBJECT_STORAGE_PREFIX
         value: starr-health-claims-copilot
       - key: AUTH_SIGNING_KEY

@@ -1,0 +1,3 @@
+Starr Health Claims Copilot ingests claim documents and extracts page-provenanced facts.
+Deterministic, date-versioned rules calculate recommendations while officers review fraud evidence, policy citations, and approve SOAP submissions.
+Local OCR and optional evidence-grounded LLM explanations support an auditable workbench; the LLM never determines payable amounts.

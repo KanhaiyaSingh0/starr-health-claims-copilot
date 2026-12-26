@@ -1,1 +1,1 @@
-"""Policy management and retrieval boundary; not implemented yet."""
+"""Policy source ingestion, retrieval, citation, and reasoning services."""

@@ -1,0 +1,277 @@
+"""Page-provenanced ingestion of policy wording PDFs."""
+
+import hashlib
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import pymupdf
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from backend.app.db.models import PolicyClause, PolicySource
+from backend.app.modules.adjudication.models import Plan
+
+logger = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_POLICY_DIR = PROJECT_ROOT / "data" / "challenge_dataset" / "policies"
+
+_PLAN_BY_POLICY_NAME = {
+    "starr smart health": Plan.SMART.value,
+    "starr family floater": Plan.FAMILY.value,
+    "starr senior care": Plan.SENIOR.value,
+}
+_CLAUSE_PATTERN = re.compile(r"(?<![\w.])(?P<number>\d{1,2}\.\d{1,2})\s+")
+_SECTION_PATTERN = re.compile(r"(?m)^\s*(?P<number>\d{1,2})\.\s+(?P<title>[^\r\n]+)")
+_POLICY_IDENTIFIER_PATTERN = re.compile(r"\bUIN\s+([A-Z0-9]+)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ExtractedPolicyClause:
+    clause_number: str
+    section_number: str
+    section_heading: str | None
+    heading: str | None
+    page_number: int
+    clause_text: str
+
+
+@dataclass(frozen=True)
+class PolicyIngestionReport:
+    source_count: int
+    clause_count: int
+    warnings: tuple[str, ...]
+
+
+def _clause_heading(clause_text: str, clause_number: str) -> str | None:
+    body = clause_text[len(clause_number) :].strip()
+    if not body:
+        return None
+    boundaries = [
+        index
+        for marker in (". ", ": ", " means ", " is ", " are ")
+        if (index := body.casefold().find(marker)) > 0
+    ]
+    heading = body[: min(boundaries)] if boundaries else body
+    return heading.strip(" .:;-")[:250] or None
+
+
+def extract_policy_clauses(
+    page_texts: list[str],
+) -> tuple[list[ExtractedPolicyClause], list[str]]:
+    """Split extracted PDF page text into exact clause text and page provenance."""
+    clauses: list[ExtractedPolicyClause] = []
+    warnings: list[str] = []
+    for page_number, page_text in enumerate(page_texts, start=1):
+        if not page_text.strip():
+            warnings.append(f"Page {page_number} has no extractable text.")
+            continue
+        clause_matches = list(_CLAUSE_PATTERN.finditer(page_text))
+        if not clause_matches:
+            warnings.append(f"Page {page_number} contains no recognizable clause numbers.")
+            continue
+        sections = list(_SECTION_PATTERN.finditer(page_text))
+        for index, match in enumerate(clause_matches):
+            end = (
+                clause_matches[index + 1].start()
+                if index + 1 < len(clause_matches)
+                else len(page_text)
+            )
+            clause_number = match.group("number")
+            section_number = clause_number.split(".", 1)[0]
+            section_boundaries = [
+                candidate.start()
+                for candidate in sections
+                if match.start() < candidate.start() < end
+                and candidate.group("number") != section_number
+            ]
+            if section_boundaries:
+                end = min(end, *section_boundaries)
+            section = next(
+                (
+                    candidate
+                    for candidate in reversed(sections)
+                    if candidate.start() < match.start()
+                    and candidate.group("number") == section_number
+                ),
+                None,
+            )
+            clause_text = page_text[match.start() : end].strip()
+            clauses.append(
+                ExtractedPolicyClause(
+                    clause_number=clause_number,
+                    section_number=section_number,
+                    section_heading=section.group("title").strip() if section else None,
+                    heading=_clause_heading(clause_text, clause_number),
+                    page_number=page_number,
+                    clause_text=clause_text,
+                )
+            )
+    return clauses, warnings
+
+
+def _source_reference(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def resolve_policy_source_path(source_reference: str) -> Path:
+    reference = Path(source_reference)
+    return reference.resolve() if reference.is_absolute() else (PROJECT_ROOT / reference).resolve()
+
+
+def _policy_metadata(path: Path, page_texts: list[str]) -> tuple[str, str | None, str | None]:
+    text = "\n".join(page_texts)
+    title = next(
+        (
+            match.group(1).strip()
+            for match in re.finditer(r"(?m)^\s*([^:\r\n]+):\s*Policy Wording\s*$", text)
+        ),
+        path.stem.replace("_", " ").title(),
+    )
+    identifier_match = _POLICY_IDENTIFIER_PATTERN.search(text)
+    identifier = identifier_match.group(1).upper() if identifier_match else None
+    plan = _PLAN_BY_POLICY_NAME.get(title.casefold())
+    return title, identifier, plan
+
+
+def ingest_policy_directory(
+    session: Session,
+    policy_dir: Path = DEFAULT_POLICY_DIR,
+) -> PolicyIngestionReport:
+    """Ingest policy PDFs idempotently; never synthesize missing clause content."""
+    warnings: list[str] = []
+    if not policy_dir.is_dir():
+        warning = "Policy source directory is unavailable."
+        logger.warning("policy_source_directory_missing")
+        return PolicyIngestionReport(0, 0, (warning,))
+
+    source_count = 0
+    clause_count = 0
+    for path in sorted(policy_dir.glob("*.pdf")):
+        try:
+            file_bytes = path.read_bytes()
+        except OSError as error:
+            warning = f"{path.name}: source file could not be read ({type(error).__name__})."
+            warnings.append(warning)
+            logger.warning("policy_source_read_failed", extra={"filename": path.name})
+            continue
+
+        digest = hashlib.sha256(file_bytes).hexdigest()
+        reference = _source_reference(path)
+        existing = session.scalar(
+            select(PolicySource).where(PolicySource.source_reference == reference)
+        )
+        if existing is not None and existing.sha256 == digest:
+            source_count += 1
+            clause_count += len(existing.clauses)
+            continue
+
+        page_texts: list[str] = []
+        page_count = 0
+        extraction_errors: list[str] = []
+        try:
+            with pymupdf.open(path) as document:
+                page_count = len(document)
+                page_texts = [
+                    page.get_text("text")
+                    for page in document
+                ]
+        except (pymupdf.FileDataError, OSError) as error:
+            extraction_errors.append(
+                f"PDF text extraction failed ({type(error).__name__})."
+            )
+
+        policy_name, policy_identifier, policy_plan = _policy_metadata(path, page_texts)
+        clauses, parse_warnings = extract_policy_clauses(page_texts)
+        source_warnings = [*extraction_errors, *parse_warnings]
+        annexure_available = any(
+            "annexure" in candidate.stem.casefold()
+            and "ii" in candidate.stem.casefold()
+            for candidate in policy_dir.glob("*.pdf")
+        )
+        if (
+            not annexure_available
+            and re.search(r"\bAnnexure\s+II\b", "\n".join(page_texts), re.IGNORECASE)
+        ):
+            source_warnings.append(
+                "Annexure II is referenced by this wording but was not included "
+                "in the available policy source documents."
+            )
+        if not clauses and not source_warnings:
+            source_warnings.append("No policy clauses could be extracted.")
+        status = (
+            "failed"
+            if extraction_errors or not clauses
+            else ("partial" if source_warnings else "ready")
+        )
+
+        if existing is None:
+            source = PolicySource(
+                policy_name=policy_name,
+                policy_identifier=policy_identifier,
+                policy_plan=policy_plan,
+                source_filename=path.name,
+                source_reference=reference,
+                sha256=digest,
+                page_count=page_count,
+                ingestion_status=status,
+                ingestion_warnings=source_warnings,
+            )
+            session.add(source)
+            session.flush()
+        else:
+            source = existing
+            source.policy_name = policy_name
+            source.policy_identifier = policy_identifier
+            source.policy_plan = policy_plan
+            source.source_filename = path.name
+            source.sha256 = digest
+            source.page_count = page_count
+            source.ingestion_status = status
+            source.ingestion_warnings = source_warnings
+            session.execute(
+                delete(PolicyClause).where(PolicyClause.policy_source_id == source.id)
+            )
+
+        for clause in clauses:
+            session.add(
+                PolicyClause(
+                    policy_source_id=source.id,
+                    clause_number=clause.clause_number,
+                    section_number=clause.section_number,
+                    section_heading=clause.section_heading,
+                    heading=clause.heading,
+                    page_number=clause.page_number,
+                    clause_text=clause.clause_text,
+                )
+            )
+        source_count += 1
+        clause_count += len(clauses)
+        warnings.extend(f"{path.name}: {warning}" for warning in source_warnings)
+        logger.info(
+            "policy_source_ingested",
+            extra={
+                "source_reference": reference,
+                "policy_identifier": policy_identifier,
+                "policy_plan": policy_plan,
+                "page_count": page_count,
+                "clause_count": len(clauses),
+                "status": status,
+            },
+        )
+        if source_warnings:
+            logger.warning(
+                "policy_source_ingestion_warnings",
+                extra={
+                    "source_reference": reference,
+                    "warnings": source_warnings,
+                },
+            )
+
+    session.commit()
+    return PolicyIngestionReport(source_count, clause_count, tuple(warnings))

@@ -1,0 +1,194 @@
+"""Claim upload, status, and document API tests."""
+
+from io import BytesIO
+
+import pytest
+from PIL import Image, ImageDraw
+
+from backend.app.modules.document_ingestion import processing
+
+
+def test_multi_file_upload_and_claim_apis(client, make_pdf) -> None:
+    files = [
+        ("files", ("invoice.pdf", make_pdf("Medical Bill\nTotal Billed: 780.00"), "application/pdf")),
+        (
+            "files",
+            (
+                "summary.pdf",
+                make_pdf("Discharge Summary\nPatient Name: Synthetic Test Patient"),
+                "application/pdf",
+            ),
+        ),
+    ]
+    response = client.post("/api/claims", files=files)
+
+    assert response.status_code == 202
+    created = response.json()
+    assert created["status"] == "queued"
+    assert len(created["document_ids"]) == 2
+    assert created["status_url"] == f"/api/jobs/{created['job_id']}"
+
+    job = client.get(created["status_url"]).json()
+    assert job["status"] == "ready"
+    assert job["progress"] == 100
+    assert job["processed_documents"] == 2
+
+    claims = client.get("/api/claims").json()
+    assert len(claims) == 1
+    assert claims[0]["claim_id"] == created["claim_id"]
+    assert claims[0]["document_count"] == 2
+
+    documents = client.get(f"/api/claims/{created['claim_id']}/documents").json()
+    assert {document["original_filename"] for document in documents} == {
+        "invoice.pdf",
+        "summary.pdf",
+    }
+    assert {document["status"] for document in documents} == {"ready"}
+    assert {document["classification"] for document in documents} == {"bill", "discharge"}
+
+    details = client.get(f"/api/claims/{created['claim_id']}").json()
+    extracted_name = details["extracted_information"]["patient_name"][0]
+    assert extracted_name["value"] == "Synthetic Test Patient"
+    assert extracted_name["source_document_id"] in created["document_ids"]
+    assert extracted_name["source_page"] == 1
+    assert extracted_name["confidence"] is not None
+    assert extracted_name["method"] == "label_regex:native_pdf_text"
+
+
+def test_invalid_file_type_is_rejected(client) -> None:
+    response = client.post(
+        "/api/claims",
+        files=[("files", ("notes.txt", b"not a supported file", "text/plain"))],
+    )
+
+    assert response.status_code == 400
+    assert "Supported formats" in response.json()["detail"]
+    assert client.get("/api/claims").json() == []
+
+
+def test_png_upload_runs_local_ocr(client) -> None:
+    image = Image.new("RGB", (1000, 180), "white")
+    ImageDraw.Draw(image).text((35, 60), "Patient Name: Synthetic Image Patient", fill="black")
+    image_buffer = BytesIO()
+    image.save(image_buffer, format="PNG")
+
+    response = client.post(
+        "/api/claims",
+        files=[("files", ("prescription.png", image_buffer.getvalue(), "image/png"))],
+    )
+    created = response.json()
+    job = client.get(created["status_url"]).json()
+    details = client.get(f"/api/claims/{created['claim_id']}").json()
+
+    patient_name = details["extracted_information"]["patient_name"][0]
+    assert response.status_code == 202
+    assert job["status"] == "ready"
+    assert details["documents"][0]["classification"] == "prescription"
+    assert patient_name["value"] == "Synthetic Image Patient"
+    assert patient_name["method"] == "label_regex:rapidocr_onnxruntime"
+
+
+def test_invalid_file_signature_is_rejected(client) -> None:
+    response = client.post(
+        "/api/claims",
+        files=[("files", ("fake.pdf", b"not a PDF", "application/pdf"))],
+    )
+
+    assert response.status_code == 400
+    assert "does not match PDF" in response.json()["detail"]
+
+
+def test_upload_size_limit_is_enforced(client_factory, make_pdf) -> None:
+    test_client, _settings = client_factory(max_upload_bytes=32)
+    with test_client:
+        response = test_client.post(
+            "/api/claims",
+            files=[("files", ("large.pdf", make_pdf("A" * 200), "application/pdf"))],
+        )
+
+    assert response.status_code == 413
+
+
+def test_duplicate_content_in_same_claim_is_rejected(client, make_pdf) -> None:
+    document = make_pdf("Medical Bill\nTotal Billed: 100.00")
+    response = client.post(
+        "/api/claims",
+        files=[
+            ("files", ("first.pdf", document, "application/pdf")),
+            ("files", ("duplicate.pdf", document, "application/pdf")),
+        ],
+    )
+
+    assert response.status_code == 409
+    assert client.get("/api/claims").json() == []
+
+
+def test_missing_values_are_returned_as_null(client, make_pdf) -> None:
+    response = client.post(
+        "/api/claims",
+        files=[("files", ("other.pdf", make_pdf("An unlabeled note."), "application/pdf"))],
+    )
+    claim_id = response.json()["claim_id"]
+    details = client.get(f"/api/claims/{claim_id}").json()
+
+    for field_name, field_values in details["extracted_information"].items():
+        assert field_values == [
+            {
+                "field_name": field_name,
+                "value": None,
+                "source_document_id": None,
+                "source_page": None,
+                "confidence": None,
+                "method": None,
+            }
+        ]
+
+
+def test_failed_document_is_retried_and_job_reports_failure(
+    client, make_pdf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_processing(*_args, **_kwargs) -> None:
+        raise ValueError("synthetic processing failure")
+
+    monkeypatch.setattr(processing, "process_document", fail_processing)
+    response = client.post(
+        "/api/claims",
+        files=[("files", ("broken.pdf", make_pdf("Synthetic text document."), "application/pdf"))],
+    )
+    created = response.json()
+
+    job = client.get(created["status_url"]).json()
+    document = client.get(f"/api/claims/{created['claim_id']}/documents").json()[0]
+    assert job["status"] == "failed"
+    assert job["progress"] == 100
+    assert len(job["errors"]) == 1
+    assert document["status"] == "failed"
+    assert document["processing_attempts"] == 2
+
+
+def test_one_document_failure_does_not_fail_other_documents(
+    client, make_pdf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_process_document = processing.process_document
+
+    def fail_one_document(session, document, settings, ocr) -> None:
+        if document.original_filename == "fails.pdf":
+            raise RuntimeError("synthetic document failure")
+        original_process_document(session, document, settings, ocr)
+
+    monkeypatch.setattr(processing, "process_document", fail_one_document)
+    response = client.post(
+        "/api/claims",
+        files=[
+            ("files", ("works.pdf", make_pdf("Medical Bill\nTotal Billed: 200.00"), "application/pdf")),
+            ("files", ("fails.pdf", make_pdf("Synthetic text document."), "application/pdf")),
+        ],
+    )
+    created = response.json()
+
+    job = client.get(created["status_url"]).json()
+    documents = client.get(f"/api/claims/{created['claim_id']}/documents").json()
+    assert job["status"] == "ready"
+    assert job["processed_documents"] == 2
+    assert len(job["errors"]) == 1
+    assert {document["status"] for document in documents} == {"ready", "failed"}

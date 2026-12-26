@@ -1,0 +1,222 @@
+"""Persistent background job runner for document classification and extraction."""
+
+import logging
+from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app.core.config import Settings
+from backend.app.db.models import (
+    Claim,
+    Document,
+    DocumentPage,
+    ExtractionResult,
+    ProcessingJob,
+)
+from backend.app.db.session import get_session_factory
+from backend.app.modules.extraction.service import extract_fields
+from backend.app.modules.fraud_detection.service import analyze_and_persist_claim
+from backend.app.modules.ocr_classification.classifier import classify_document
+from backend.app.modules.ocr_classification.ocr import (
+    RapidOCREngine,
+    extract_document_pages,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_storage_path(settings: Settings, relative_path: str) -> Path:
+    root = settings.upload_dir.resolve()
+    candidate = (root / relative_path).resolve()
+    if root not in candidate.parents:
+        raise ValueError("Stored document path is outside the upload directory")
+    return candidate
+
+
+def process_document(
+    session: Session,
+    document: Document,
+    settings: Settings,
+    ocr: RapidOCREngine,
+) -> None:
+    """Classify one stored document and persist page-provenanced fields."""
+    path = _resolve_storage_path(settings, document.storage_path)
+    if not path.is_file():
+        raise FileNotFoundError("Stored document is unavailable")
+
+    pages = extract_document_pages(path, ocr)
+    full_text = "\n".join(page.text for page in pages)
+    classification = classify_document(
+        full_text,
+        filename=document.original_filename,
+        content_type=document.content_type,
+    )
+
+    document.extractions.clear()
+    document.pages.clear()
+    for page in pages:
+        document.pages.append(
+            DocumentPage(
+                page_number=page.page_number,
+                text=page.text,
+                extraction_method=page.method,
+                confidence=page.confidence,
+            )
+        )
+    for extracted in extract_fields(pages):
+        document.extractions.append(
+            ExtractionResult(
+                field_name=extracted.field_name,
+                value=extracted.value,
+                source_page=extracted.source_page,
+                confidence=extracted.confidence,
+                method=extracted.method,
+            )
+        )
+
+    document.classification = classification.document_type
+    document.classification_confidence = classification.confidence
+    document.status = "ready"
+    document.error_message = None
+
+
+def _fail_document(
+    session: Session,
+    job_id: str,
+    document_id: str,
+    filename: str,
+    error: Exception,
+    terminal: bool,
+) -> None:
+    session.rollback()
+    document = session.get(Document, document_id)
+    job = session.get(ProcessingJob, job_id)
+    if document is None or job is None:
+        return
+
+    message = f"{type(error).__name__}: document processing failed"
+    document.status = "failed" if terminal else "queued"
+    document.error_message = message[:500]
+    if terminal and not any(item["document_id"] == document.id for item in job.errors):
+        job.errors = [
+            *job.errors,
+            {
+                "document_id": document.id,
+                "filename": filename,
+                "message": message,
+            },
+        ]
+
+
+def process_job(job_id: str, settings: Settings) -> None:
+    """Process a persisted job; failures are isolated to their document."""
+    factory = get_session_factory(settings.database_url)
+    ocr = RapidOCREngine()
+    with factory() as session:
+        job = session.get(ProcessingJob, job_id)
+        if job is None or job.status != "queued":
+            return
+
+        claim = session.get(Claim, job.claim_id)
+        if claim is None:
+            job.status = "failed"
+            job.error_message = "Claim not found for processing job"
+            session.commit()
+            return
+
+        job.status = "processing"
+        job.attempt_count += 1
+        claim.status = "processing"
+        document_ids = list(
+            session.scalars(
+                select(Document.id)
+                .where(Document.claim_id == claim.id)
+                .order_by(Document.created_at, Document.id)
+            )
+        )
+        session.commit()
+
+        successful_documents = 0
+        try:
+            for document_id in document_ids:
+                document = session.get(Document, document_id)
+                if document is None:
+                    continue
+
+                processed = False
+                last_error: Exception | None = None
+                for attempt in range(1, max(1, settings.processing_max_attempts) + 1):
+                    document.status = "processing"
+                    document.processing_attempts += 1
+                    session.commit()
+                    try:
+                        process_document(session, document, settings, ocr)
+                        session.commit()
+                        successful_documents += 1
+                        processed = True
+                        break
+                    except Exception as error:
+                        last_error = error
+                        logger.warning(
+                            "document_processing_attempt_failed",
+                            extra={
+                                "job_id": job_id,
+                                "document_id": document_id,
+                                "attempt": attempt,
+                                "error_type": type(error).__name__,
+                            },
+                        )
+                        _fail_document(
+                            session,
+                            job_id,
+                            document_id,
+                            document.original_filename,
+                            error,
+                            terminal=attempt >= max(1, settings.processing_max_attempts),
+                        )
+                        session.commit()
+
+                job = session.get(ProcessingJob, job_id)
+                if job is None:
+                    return
+                job.processed_documents += 1
+                job.progress = int(
+                    job.processed_documents * 100 / max(job.total_documents, 1)
+                )
+                if not processed and last_error is not None:
+                    logger.error(
+                        "document_processing_failed",
+                        extra={"job_id": job_id, "document_id": document_id},
+                    )
+                session.commit()
+
+            job = session.get(ProcessingJob, job_id)
+            claim = session.get(Claim, claim.id)
+            if job is None or claim is None:
+                return
+            job.status = "ready" if successful_documents else "failed"
+            claim.status = job.status
+            if not successful_documents:
+                job.error_message = "All documents failed processing"
+            elif job.errors:
+                job.error_message = "One or more documents failed processing"
+            job.progress = 100
+            session.commit()
+            if successful_documents:
+                analyze_and_persist_claim(session, claim.id)
+        except Exception as error:
+            session.rollback()
+            logger.error(
+                "processing_job_failed",
+                extra={"job_id": job_id, "error_type": type(error).__name__},
+            )
+            failed_job = session.get(ProcessingJob, job_id)
+            if failed_job is not None:
+                failed_job.status = "failed"
+                failed_job.error_message = "Processing job failed unexpectedly"
+                failed_job.progress = 100
+                failed_claim = session.get(Claim, failed_job.claim_id)
+                if failed_claim is not None:
+                    failed_claim.status = "failed"
+                session.commit()

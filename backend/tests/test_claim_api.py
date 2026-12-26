@@ -1,5 +1,6 @@
 """Claim upload, status, and document API tests."""
 
+import logging
 from io import BytesIO
 
 import pytest
@@ -66,15 +67,27 @@ def test_invalid_file_type_is_rejected(client) -> None:
     assert client.get("/api/claims").json() == []
 
 
-def test_png_upload_runs_local_ocr(client) -> None:
+@pytest.mark.parametrize(
+    ("image_format", "filename", "content_type"),
+    [
+        ("PNG", "prescription.png", "image/png"),
+        ("JPEG", "prescription.jpg", "image/jpeg"),
+    ],
+)
+def test_image_upload_runs_local_ocr(
+    client,
+    image_format: str,
+    filename: str,
+    content_type: str,
+) -> None:
     image = Image.new("RGB", (1000, 180), "white")
     ImageDraw.Draw(image).text((35, 60), "Patient Name: Synthetic Image Patient", fill="black")
     image_buffer = BytesIO()
-    image.save(image_buffer, format="PNG")
+    image.save(image_buffer, format=image_format)
 
     response = client.post(
         "/api/claims",
-        files=[("files", ("prescription.png", image_buffer.getvalue(), "image/png"))],
+        files=[("files", (filename, image_buffer.getvalue(), content_type))],
     )
     created = response.json()
     job = client.get(created["status_url"]).json()
@@ -86,6 +99,69 @@ def test_png_upload_runs_local_ocr(client) -> None:
     assert details["documents"][0]["classification"] == "prescription"
     assert patient_name["value"] == "Synthetic Image Patient"
     assert patient_name["method"] == "label_regex:rapidocr_onnxruntime"
+
+
+def test_ocr_initialization_import_error_is_retried_and_logs_are_sanitized(
+    client,
+    caplog,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rapidocr_onnxruntime
+
+    def fail_initialization() -> None:
+        raise ImportError("libGL.so.1: cannot open shared object file")
+
+    monkeypatch.setattr(rapidocr_onnxruntime, "RapidOCR", fail_initialization)
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.app.modules.document_ingestion.processing",
+    )
+
+    image = Image.new("RGB", (80, 40), "white")
+    image_buffer = BytesIO()
+    image.save(image_buffer, format="JPEG")
+    response = client.post(
+        "/api/claims",
+        files=[
+            (
+                "files",
+                (
+                    "Synthetic Patient Private Name.jpg",
+                    image_buffer.getvalue(),
+                    "image/jpeg",
+                ),
+            )
+        ],
+    )
+    created = response.json()
+    job = client.get(created["status_url"]).json()
+    document = client.get(
+        f"/api/claims/{created['claim_id']}/documents"
+    ).json()[0]
+    attempts = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "document_processing_attempt_failed"
+    ]
+    terminal_failures = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "document_processing_failed"
+    ]
+
+    assert response.status_code == 202
+    assert job["status"] == "failed"
+    assert document["processing_attempts"] == 2
+    assert document["error_message"] == "ImportError: document processing failed"
+    assert [record.attempt for record in attempts] == [1, 2]
+    assert all(record.error_type == "ImportError" for record in attempts)
+    assert all(record.document_filename == "<redacted>.jpg" for record in attempts)
+    assert all(record.document_id and record.job_id for record in attempts)
+    assert all(record.exc_info is not None for record in attempts)
+    assert len(terminal_failures) == 1
+    assert terminal_failures[0].exc_info is not None
+    assert "libGL.so.1" in caplog.text
+    assert "Synthetic Patient Private Name" not in caplog.text
 
 
 def test_invalid_file_signature_is_rejected(client) -> None:

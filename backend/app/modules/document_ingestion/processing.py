@@ -30,6 +30,7 @@ from backend.app.modules.ocr_classification.ocr import (
 
 logger = logging.getLogger(__name__)
 _HASH_CHUNK_SIZE = 64 * 1024
+_SAFE_LOG_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg"}
 
 
 class DocumentIntegrityError(ValueError):
@@ -46,6 +47,11 @@ class DocumentHashMismatchError(DocumentIntegrityError):
 
 class DocumentTooLargeError(DocumentIntegrityError):
     """A stored document exceeds the configured upload size limit."""
+
+
+def _safe_log_filename(filename: str) -> str:
+    extension = Path(filename).suffix.lower()
+    return f"<redacted>{extension}" if extension in _SAFE_LOG_EXTENSIONS else "<redacted>"
 
 
 def _resolve_storage_path(settings: Settings, relative_path: str) -> Path:
@@ -254,9 +260,13 @@ def process_job(job_id: str, settings: Settings) -> None:
                             extra={
                                 "job_id": job_id,
                                 "document_id": document_id,
+                                "document_filename": _safe_log_filename(
+                                    document.original_filename
+                                ),
                                 "attempt": attempt,
                                 "error_type": type(error).__name__,
                             },
+                            exc_info=True,
                         )
                         _fail_document(
                             session,
@@ -278,7 +288,20 @@ def process_job(job_id: str, settings: Settings) -> None:
                 if not processed and last_error is not None:
                     logger.error(
                         "document_processing_failed",
-                        extra={"job_id": job_id, "document_id": document_id},
+                        extra={
+                            "job_id": job_id,
+                            "document_id": document_id,
+                            "document_filename": _safe_log_filename(
+                                document.original_filename
+                            ),
+                            "attempt": max(1, settings.processing_max_attempts),
+                            "error_type": type(last_error).__name__,
+                        },
+                        exc_info=(
+                            type(last_error),
+                            last_error,
+                            last_error.__traceback__,
+                        ),
                     )
                 session.commit()
 
@@ -298,7 +321,7 @@ def process_job(job_id: str, settings: Settings) -> None:
                 analyze_and_persist_claim(session, claim.id)
         except Exception as error:
             session.rollback()
-            logger.error(
+            logger.exception(
                 "processing_job_failed",
                 extra={"job_id": job_id, "error_type": type(error).__name__},
             )

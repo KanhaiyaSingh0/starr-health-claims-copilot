@@ -9,6 +9,7 @@ import pytest
 import yaml
 from botocore.exceptions import ClientError
 from fastapi import UploadFile
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -170,6 +171,45 @@ def test_s3_upload_and_processing_materialize_without_local_persistence(
         assert path.read_bytes() == content
     remove_staged_documents([staged], settings)
     assert ("starr-demo", staged.storage_path) not in fake_s3.objects
+
+
+def test_s3_document_processing_passes_verified_original_image_bytes_to_ocr(
+    tmp_path, fake_s3
+) -> None:
+    settings = _s3_settings(tmp_path)
+    image_buffer = BytesIO()
+    Image.new("RGB", (32, 24), "white").save(image_buffer, format="JPEG")
+    content = image_buffer.getvalue()
+    staged = asyncio.run(
+        store_upload(
+            UploadFile(file=BytesIO(content), filename="claim.jpg"),
+            "claim-123",
+            settings,
+        )
+    )
+
+    class RecordingOCR:
+        received_bytes: bytes | None = None
+
+        def recognize(self, image_bytes: bytes) -> tuple[str, float]:
+            self.received_bytes = image_bytes
+            return "Patient Name: Synthetic R2 Patient", 0.99
+
+    ocr = RecordingOCR()
+    document = Document(
+        id=staged.document_id,
+        claim_id="claim-123",
+        original_filename=staged.original_filename,
+        content_type=staged.content_type,
+        file_size=staged.file_size,
+        sha256=staged.sha256,
+        storage_path=staged.storage_path,
+    )
+
+    process_document(None, document, settings, ocr)
+
+    assert ocr.received_bytes == content
+    assert document.pages[0].text == "Patient Name: Synthetic R2 Patient"
 
 
 def test_s3_upload_failure_does_not_fall_back_to_local_storage(

@@ -458,6 +458,13 @@ export function getJob(jobId: string): Promise<ProcessingJob> {
   return request<ProcessingJob>(`/api/jobs/${encodeURIComponent(jobId)}`);
 }
 
+export function retryClaimProcessing(claimId: string): Promise<ProcessingJob> {
+  return postJson<ProcessingJob>(
+    `/api/claims/${encodeURIComponent(claimId)}/retry-processing`,
+    {},
+  );
+}
+
 export function reviewFraudFinding(
   claimId: string,
   findingId: string,

@@ -10,6 +10,7 @@ import {
   getClaims,
   getJob,
   logout,
+  retryClaimProcessing,
   uploadClaim,
 } from "./api";
 import AdjudicationPanel from "./AdjudicationPanel";
@@ -62,6 +63,7 @@ function App() {
   const [activeJob, setActiveJob] = useState<ProcessingJob | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [isUploading, setIsUploading] = useState(false);
+  const [isRetrying, setIsRetrying] = useState(false);
   const [isLoadingClaims, setIsLoadingClaims] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -226,6 +228,31 @@ function App() {
       );
     } finally {
       setIsUploading(false);
+    }
+  }
+
+  async function handleRetryProcessing() {
+    if (!selectedClaimId) return;
+    setIsRetrying(true);
+    setError(null);
+    try {
+      const job = await retryClaimProcessing(selectedClaimId);
+      setActiveJob(job);
+      setActiveJobId(job.job_id);
+      const [updatedClaims, updatedDetails] = await Promise.all([
+        getClaims(),
+        getClaim(selectedClaimId),
+      ]);
+      setClaims(updatedClaims);
+      setClaimDetails(updatedDetails);
+    } catch (retryError) {
+      setError(
+        retryError instanceof Error
+          ? retryError.message
+          : "Could not restart claim processing",
+      );
+    } finally {
+      setIsRetrying(false);
     }
   }
 
@@ -532,11 +559,24 @@ function App() {
                   </h2>
                 </div>
                 {selectedClaim && (
-                  <span
-                    className={`rounded-full px-3 py-1.5 text-xs font-semibold uppercase ${statusClasses(selectedClaim.status)}`}
-                  >
-                    {selectedClaim.status}
-                  </span>
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={`rounded-full px-3 py-1.5 text-xs font-semibold uppercase ${statusClasses(selectedClaim.status)}`}
+                    >
+                      {selectedClaim.status}
+                    </span>
+                    {(selectedClaim.status === "processing" ||
+                      selectedClaim.status === "failed") && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRetryProcessing()}
+                        disabled={isRetrying}
+                        className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-ink disabled:opacity-50"
+                      >
+                        {isRetrying ? "Restarting…" : "Retry processing"}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
 

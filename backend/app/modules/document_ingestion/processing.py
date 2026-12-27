@@ -150,6 +150,11 @@ def process_document(
 
     document.extractions.clear()
     document.pages.clear()
+    # Delete old provenance rows before inserting replacements. SQLAlchemy may
+    # otherwise insert the new page rows before flushing delete-orphan changes,
+    # violating the per-document page-number uniqueness constraint on retries.
+    if session is not None:
+        session.flush()
     for page in pages:
         document.pages.append(
             DocumentPage(

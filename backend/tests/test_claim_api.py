@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -10,6 +11,8 @@ from fastapi import BackgroundTasks
 from PIL import Image, ImageDraw
 
 from backend.app.api.routes import claims
+from backend.app.db.models import Claim, Document, ProcessingJob
+from backend.app.db.session import get_session_factory
 from backend.app.modules.document_ingestion.capacity import reserve_processing_slot
 from backend.app.modules.document_ingestion import processing
 
@@ -94,6 +97,40 @@ def test_claim_upload_is_backpressured_before_persistence(client, make_pdf) -> N
     )
     assert response.headers["retry-after"] == "5"
     assert client.get("/api/claims").json() == []
+
+
+def test_stale_processing_job_can_be_retried(client_factory, make_pdf) -> None:
+    client, settings = client_factory()
+    with client:
+        created_response = client.post(
+            "/api/claims",
+            files=[("files", ("stalled.pdf", make_pdf("Synthetic bill"), "application/pdf"))],
+        )
+        created = created_response.json()
+
+        factory = get_session_factory(settings.database_url)
+        with factory() as session:
+            job = session.get(ProcessingJob, created["job_id"])
+            claim = session.get(Claim, created["claim_id"])
+            document = session.get(Document, created["document_ids"][0])
+            assert job is not None and claim is not None and document is not None
+            job.status = "processing"
+            job.progress = 0
+            job.processed_documents = 0
+            job.updated_at = datetime.now(timezone.utc) - timedelta(minutes=6)
+            claim.status = "processing"
+            document.status = "processing"
+            session.commit()
+
+        retried = client.post(
+            f"/api/claims/{created['claim_id']}/retry-processing",
+        )
+
+        assert retried.status_code == 200
+        status_response = client.get(f"/api/jobs/{created['job_id']}")
+        assert status_response.json()["status"] == "ready"
+        assert status_response.json()["attempt_count"] == 2
+        assert client.get(created["status_url"]).json()["progress"] == 100
 
 
 def test_cancelled_upload_cleans_up_previously_staged_documents(monkeypatch) -> None:

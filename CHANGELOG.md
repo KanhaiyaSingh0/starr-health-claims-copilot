@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reuse one lazy RapidOCR/ONNX session set, cap OCR threads, release per-page image buffers, and limit claim/evaluation processing to one admitted job per process.
 - Inspect the official challenge dataset and document its inventory in `docs/dataset-inspection.md`.
 - Add SQLAlchemy persistence for claims, documents, extraction results, and processing jobs.
 - Add validated multi-file uploads, local storage, duplicate checks, background processing, and retry/status APIs.

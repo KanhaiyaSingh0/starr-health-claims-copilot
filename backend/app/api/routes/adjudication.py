@@ -25,6 +25,10 @@ from backend.app.db.models import (
     PolicyReasoningRecord,
 )
 from backend.app.db.session import get_db
+from backend.app.modules.document_ingestion.capacity import (
+    ProcessingSlot,
+    reserve_processing_slot,
+)
 from backend.app.modules.adjudication.engine import adjudicate
 from backend.app.modules.adjudication.models import AdjudicationResult
 from backend.app.modules.adjudication.schemas import (
@@ -284,6 +288,68 @@ def _reason_about_request(
     )
 
 
+def _queue_evaluation_submission(
+    request_context: Request,
+    background_tasks: BackgroundTasks,
+    request: ChallengeEvaluationRequest,
+    settings: Settings,
+    db: Session,
+    snapshot: dict[str, object],
+    digest: str,
+    reservation: ProcessingSlot,
+) -> ChallengeEvaluationAccepted:
+    submission = EvaluationSubmission(
+        id=str(uuid4()),
+        claim_id=request.claim_id,
+        policy_number=request.policy_number,
+        request_digest=digest,
+        input_snapshot=snapshot,
+        status="queued",
+        result=_initial_result(request.network),
+        ingestion_claim_id=str(uuid4()),
+    )
+    db.add(submission)
+    try:
+        db.commit()
+        db.refresh(submission)
+    except IntegrityError as error:
+        db.rollback()
+        existing = db.scalar(
+            select(EvaluationSubmission).where(
+                EvaluationSubmission.claim_id == request.claim_id
+            )
+        )
+        if existing is None:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not persist evaluation submission",
+            ) from error
+        if existing.request_digest != digest:
+            raise HTTPException(
+                status_code=409,
+                detail="This challenge claim_id already has a different evaluation request",
+            ) from error
+        return ChallengeEvaluationAccepted(
+            run_id=existing.id,
+            status_url=_challenge_status_url(request_context, existing),
+            created_at=existing.created_at,
+            status=existing.status,
+        )
+
+    reservation.schedule(
+        background_tasks,
+        process_evaluation_submission,
+        submission.id,
+        settings,
+    )
+    return ChallengeEvaluationAccepted(
+        run_id=submission.id,
+        status_url=_challenge_status_url(request_context, submission),
+        created_at=submission.created_at,
+        status="queued",
+    )
+
+
 @router.post(
     "/api/claims/{claim_id}/adjudicate",
     response_model=AdjudicationRunResponse,
@@ -370,55 +436,25 @@ def evaluate_claim(
         except RemoteFileError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
-        submission = EvaluationSubmission(
-            id=str(uuid4()),
-            claim_id=request.claim_id,
-            policy_number=request.policy_number,
-            request_digest=digest,
-            input_snapshot=snapshot,
-            status="queued",
-            result=_initial_result(request.network),
-            ingestion_claim_id=str(uuid4()),
-        )
-        db.add(submission)
+        reservation = reserve_processing_slot()
+        if reservation is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Document processing capacity is busy; retry shortly",
+            )
         try:
-            db.commit()
-            db.refresh(submission)
-        except IntegrityError as error:
-            db.rollback()
-            existing = db.scalar(
-                select(EvaluationSubmission).where(
-                    EvaluationSubmission.claim_id == request.claim_id
-                )
+            return _queue_evaluation_submission(
+                request_context,
+                background_tasks,
+                request,
+                settings,
+                db,
+                snapshot,
+                digest,
+                reservation,
             )
-            if existing is None:
-                raise HTTPException(
-                    status_code=500,
-                    detail="Could not persist evaluation submission",
-                ) from error
-            if existing.request_digest != digest:
-                raise HTTPException(
-                    status_code=409,
-                    detail="This challenge claim_id already has a different evaluation request",
-                ) from error
-            return ChallengeEvaluationAccepted(
-                run_id=existing.id,
-                status_url=_challenge_status_url(request_context, existing),
-                created_at=existing.created_at,
-                status=existing.status,
-            )
-
-        background_tasks.add_task(
-            process_evaluation_submission,
-            submission.id,
-            settings,
-        )
-        return ChallengeEvaluationAccepted(
-            run_id=submission.id,
-            status_url=_challenge_status_url(request_context, submission),
-            created_at=submission.created_at,
-            status="queued",
-        )
+        finally:
+            reservation.release()
 
     authorize_officer_request(request_context, db)
     result = adjudicate(request.to_engine_input())

@@ -335,9 +335,27 @@ function errorMessage(payload: unknown, status: number): string {
   return `Request failed (${status})`;
 }
 
+async function readJson(response: Response): Promise<unknown> {
+  const body = await response.text();
+  if (!body.trim()) {
+    if (!response.ok) {
+      throw new ApiError(`Request failed (${response.status})`, response.status);
+    }
+    throw new Error(`Server returned an empty response (${response.status})`);
+  }
+  try {
+    return JSON.parse(body) as unknown;
+  } catch {
+    if (!response.ok) {
+      throw new ApiError(`Request failed (${response.status})`, response.status);
+    }
+    throw new Error(`Server returned an invalid response (${response.status})`);
+  }
+}
+
 async function request<T>(url: string): Promise<T> {
   const response = await fetch(url, { credentials: "include" });
-  const payload: unknown = await response.json();
+  const payload = await readJson(response);
   if (!response.ok) {
     throw new ApiError(errorMessage(payload, response.status), response.status);
   }
@@ -355,7 +373,7 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
     },
     body: JSON.stringify(body),
   });
-  const payload: unknown = await response.json();
+  const payload = await readJson(response);
   if (!response.ok) {
     throw new ApiError(errorMessage(payload, response.status), response.status);
   }
@@ -386,7 +404,7 @@ export async function logout(): Promise<void> {
     headers: csrf ? { "X-CSRF-Token": csrf } : {},
   });
   if (!response.ok) {
-    const payload: unknown = await response.json();
+    const payload = await readJson(response);
     throw new ApiError(errorMessage(payload, response.status), response.status);
   }
 }
@@ -421,7 +439,7 @@ export async function updateAdminUser(
     },
     body: JSON.stringify(input),
   });
-  const payload: unknown = await response.json();
+  const payload = await readJson(response);
   if (!response.ok) {
     throw new ApiError(errorMessage(payload, response.status), response.status);
   }

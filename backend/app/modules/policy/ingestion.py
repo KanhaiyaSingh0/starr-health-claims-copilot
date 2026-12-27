@@ -333,6 +333,7 @@ def ingest_policy_directory(
         source_count += count
         clause_count += clauses
         warnings.extend(source_warnings)
+        del file_bytes
 
     session.commit()
     return PolicyIngestionReport(source_count, clause_count, tuple(warnings))
@@ -362,20 +363,22 @@ def ingest_policy_sources(
     warnings: list[str] = []
     for key in keys:
         filename = Path(key).name
+        file_bytes = read_object_limited(
+            settings,
+            key,
+            MAX_POLICY_PDF_BYTES,
+        )
         count, clauses, source_warnings = _ingest_policy_bytes(
             session,
             source_filename=filename,
             source_reference=policy_source_reference(settings, key),
-            file_bytes=read_object_limited(
-                settings,
-                key,
-                MAX_POLICY_PDF_BYTES,
-            ),
+            file_bytes=file_bytes,
             available_source_filenames=filenames,
         )
         source_count += count
         clause_count += clauses
         warnings.extend(source_warnings)
+        del file_bytes
 
     session.commit()
     return PolicyIngestionReport(source_count, clause_count, tuple(warnings))

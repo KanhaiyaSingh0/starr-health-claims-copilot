@@ -24,8 +24,9 @@ from backend.app.modules.extraction.service import extract_fields
 from backend.app.modules.fraud_detection.service import analyze_and_persist_claim
 from backend.app.modules.ocr_classification.classifier import classify_document
 from backend.app.modules.ocr_classification.ocr import (
-    RapidOCREngine,
+    OCRAdapter,
     extract_document_pages,
+    get_rapid_ocr_engine,
 )
 
 logger = logging.getLogger(__name__)
@@ -129,7 +130,7 @@ def process_document(
     session: Session,
     document: Document,
     settings: Settings,
-    ocr: RapidOCREngine,
+    ocr: OCRAdapter,
 ) -> None:
     """Classify one stored document and persist page-provenanced fields."""
     with _materialize_document(settings, document.storage_path) as path:
@@ -209,7 +210,7 @@ def _fail_document(
 def process_job(job_id: str, settings: Settings) -> None:
     """Process a persisted job; failures are isolated to their document."""
     factory = get_session_factory(settings.database_url)
-    ocr = RapidOCREngine()
+    ocr = get_rapid_ocr_engine()
     with factory() as session:
         job = session.get(ProcessingJob, job_id)
         if job is None or job.status != "queued":

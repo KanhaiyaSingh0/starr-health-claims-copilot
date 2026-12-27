@@ -1,15 +1,19 @@
 """PDF/OCR extraction and provenance tests."""
 
 from io import BytesIO
+from pathlib import Path
+import weakref
 
 import pymupdf
+import pytest
 from PIL import Image, ImageDraw
 
 from backend.app.modules.extraction.service import FIELD_NAMES, extract_fields
+from backend.app.modules.ocr_classification import ocr as ocr_module
 from backend.app.modules.ocr_classification.ocr import (
     PageText,
-    RapidOCREngine,
     extract_document_pages,
+    get_rapid_ocr_engine,
 )
 
 
@@ -88,16 +92,97 @@ def test_page_number_is_preserved_for_extracted_field(make_pdf, tmp_path) -> Non
     assert admission_date.method == "label_regex:native_pdf_text"
 
 
-def test_rapidocr_recognizes_synthetic_image() -> None:
+def test_shared_rapidocr_engine_reuses_three_single_thread_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cv2
+    import rapidocr_onnxruntime.utils as rapidocr_utils
+
+    monkeypatch.setattr(ocr_module, "_SHARED_ENGINE", None)
+    original_inference_session = rapidocr_utils.InferenceSession
+    session_options = []
+
+    def count_sessions(*args, **kwargs):
+        session_options.append(kwargs["sess_options"])
+        return original_inference_session(*args, **kwargs)
+
+    monkeypatch.setattr(rapidocr_utils, "InferenceSession", count_sessions)
     image = Image.new("RGB", (1000, 180), "white")
     ImageDraw.Draw(image).text((35, 60), "Patient Name: Synthetic Test Patient", fill="black")
     buffer = BytesIO()
     image.save(buffer, format="PNG")
+    image_bytes = buffer.getvalue()
 
-    text, confidence = RapidOCREngine().recognize(buffer.getvalue())
+    first_engine = get_rapid_ocr_engine()
+    second_engine = get_rapid_ocr_engine()
+    text, confidence = first_engine.recognize(image_bytes)
+    repeated_text, repeated_confidence = second_engine.recognize(image_bytes)
 
+    assert first_engine is second_engine
     assert "Synthetic Test Patient" in text
     assert confidence > 0.5
+    assert repeated_text == text
+    assert repeated_confidence == confidence
+    assert len(session_options) == 3
+    assert all(options.intra_op_num_threads == 1 for options in session_options)
+    assert all(options.inter_op_num_threads == 1 for options in session_options)
+    assert cv2.getNumThreads() == 1
+
+
+def test_scanned_pdf_pages_release_pixmaps_and_ocr_sequentially(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakePixmap:
+        def tobytes(self, _format: str) -> bytes:
+            return b"synthetic-png"
+
+    pixmap_references = []
+
+    class FakePage:
+        def get_text(self, _mode: str) -> str:
+            return ""
+
+        def get_pixmap(self, **_kwargs) -> FakePixmap:
+            if pixmap_references:
+                assert pixmap_references[-1]() is None
+            pixmap = FakePixmap()
+            pixmap_references.append(weakref.ref(pixmap))
+            return pixmap
+
+    class FakeDocument:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def __iter__(self):
+            return iter((FakePage(), FakePage()))
+
+    class SequentialOCR:
+        active_calls = 0
+        maximum_active_calls = 0
+        call_count = 0
+
+        def recognize(self, _image_bytes: bytes) -> tuple[str, float]:
+            self.active_calls += 1
+            self.maximum_active_calls = max(
+                self.maximum_active_calls,
+                self.active_calls,
+            )
+            self.call_count += 1
+            self.active_calls -= 1
+            return f"page {self.call_count}", 0.9
+
+    monkeypatch.setattr(ocr_module.pymupdf, "open", lambda _path: FakeDocument())
+    recognizer = SequentialOCR()
+
+    pages = extract_document_pages(Path("scanned.pdf"), recognizer)
+
+    assert [page.text for page in pages] == ["page 1", "page 2"]
+    assert recognizer.call_count == 2
+    assert recognizer.maximum_active_calls == 1
+    assert all(reference() is None for reference in pixmap_references)
 
 
 def test_scanned_pdf_page_uses_rapidocr(tmp_path) -> None:
@@ -113,7 +198,7 @@ def test_scanned_pdf_page_uses_rapidocr(tmp_path) -> None:
     document.save(pdf_path)
     document.close()
 
-    pages = extract_document_pages(pdf_path, RapidOCREngine())
+    pages = extract_document_pages(pdf_path, get_rapid_ocr_engine())
 
     assert pages[0].method == "rapidocr_onnxruntime"
     assert "Synthetic Scan Patient" in pages[0].text

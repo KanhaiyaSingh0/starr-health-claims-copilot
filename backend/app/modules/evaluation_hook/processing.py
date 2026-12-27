@@ -228,6 +228,7 @@ def process_evaluation_submission(
                 raise ValueError("Evaluation request contains duplicate file content")
             digests.add(document.sha256)
             staged.append(document)
+            del remote
 
         job_id = str(uuid4())
         claim = Claim(id=ingestion_claim_id, status="queued")

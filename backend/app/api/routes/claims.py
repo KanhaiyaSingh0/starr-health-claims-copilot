@@ -1,5 +1,6 @@
 """Claim upload, listing, detail, and document APIs."""
 
+import asyncio
 import logging
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -20,6 +21,10 @@ from backend.app.db.models import (
     ProcessingJob,
 )
 from backend.app.db.session import get_db
+from backend.app.modules.document_ingestion.capacity import (
+    ProcessingSlot,
+    reserve_processing_slot,
+)
 from backend.app.modules.document_ingestion.processing import process_job
 from backend.app.modules.document_ingestion.storage import (
     FileValidationError,
@@ -181,22 +186,20 @@ async def _stage_uploads(
     except HTTPException:
         await remove_staged_documents_async(staged, settings)
         raise
+    except asyncio.CancelledError:
+        await asyncio.shield(remove_staged_documents_async(staged, settings))
+        raise
     except Exception:
         await remove_staged_documents_async(staged, settings)
         raise
 
 
-@router.post(
-    "/claims",
-    response_model=ClaimCreated,
-    status_code=202,
-    summary="Upload multiple documents and create a claim",
-)
-async def create_claim(
+async def _create_claim(
     background_tasks: BackgroundTasks,
-    files: list[UploadFile] = File(..., description="PDF, PNG, or JPG files for one claim"),
-    settings: Settings = Depends(get_app_settings),
-    db: Session = Depends(get_db),
+    files: list[UploadFile],
+    settings: Settings,
+    db: Session,
+    reservation: ProcessingSlot,
 ) -> ClaimCreated:
     claim_id = str(uuid4())
     staged = await _stage_uploads(files, claim_id, settings)
@@ -244,7 +247,7 @@ async def create_claim(
             )
         if persistence == "committed":
             logger.warning("claim_persistence_commit_acknowledgement_lost")
-            background_tasks.add_task(process_job, job_id, settings)
+            reservation.schedule(background_tasks, process_job, job_id, settings)
             return ClaimCreated(
                 claim_id=claim_id,
                 status="queued",
@@ -281,7 +284,7 @@ async def create_claim(
             )
         if persistence == "committed":
             logger.warning("claim_persistence_commit_acknowledgement_lost")
-            background_tasks.add_task(process_job, job_id, settings)
+            reservation.schedule(background_tasks, process_job, job_id, settings)
             return ClaimCreated(
                 claim_id=claim_id,
                 status="queued",
@@ -299,7 +302,7 @@ async def create_claim(
         )
         raise HTTPException(status_code=500, detail="Could not save uploaded claim") from error
 
-    background_tasks.add_task(process_job, job_id, settings)
+    reservation.schedule(background_tasks, process_job, job_id, settings)
     return ClaimCreated(
         claim_id=claim_id,
         status="queued",
@@ -307,6 +310,37 @@ async def create_claim(
         document_ids=[item.document_id for item in staged],
         status_url=f"/api/jobs/{job_id}",
     )
+
+
+@router.post(
+    "/claims",
+    response_model=ClaimCreated,
+    status_code=202,
+    summary="Upload multiple documents and create a claim",
+)
+async def create_claim(
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(..., description="PDF, PNG, or JPG files for one claim"),
+    settings: Settings = Depends(get_app_settings),
+    db: Session = Depends(get_db),
+) -> ClaimCreated:
+    reservation = reserve_processing_slot()
+    if reservation is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Document processing capacity is busy; retry shortly",
+            headers={"Retry-After": "5"},
+        )
+    try:
+        return await _create_claim(
+            background_tasks,
+            files,
+            settings,
+            db,
+            reservation,
+        )
+    finally:
+        reservation.release()
 
 
 @router.get("/claims", response_model=list[ClaimSummary], summary="List claims")

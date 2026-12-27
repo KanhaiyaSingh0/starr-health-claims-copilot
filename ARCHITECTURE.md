@@ -19,7 +19,7 @@ Persistent records live in Neon PostgreSQL. Claim originals and authorized polic
 
 Tables are initialized with SQLAlchemy `create_all` during startup, and configured bootstrap accounts are inserted only when the username is absent. This supports a fresh pilot schema and creation of the new user table; it is not a migration system. Schema evolution for a persistent deployment requires Alembic migrations.
 
-Document jobs, public evaluation jobs, login throttling, and SOAP tokens remain process-local. The Render manifest pins one instance, and the container runs one worker. Restarts can interrupt document jobs (SOAP outbox submissions are recovered for reconciliation); multi-instance scaling is unsupported until durable queueing, persistent policy/job recovery, shared rate limiting, and coordinated SOAP sessions are implemented.
+Document and public evaluation submissions share one in-process processing slot. A new intake request receives HTTP 503 while that slot is occupied; the slot is reserved before claim staging or evaluation download, then released after the worker finishes. This bounds active and accepted-but-pending document work to one job for the single Render process. Login throttling and SOAP tokens also remain process-local. The Render manifest pins one instance, and the container runs one worker. Restarts can interrupt document jobs (SOAP outbox submissions are recovered for reconciliation); multi-instance scaling is unsupported until durable queueing, persistent policy/job recovery, shared rate limiting, and coordinated SOAP sessions are implemented.
 
 ### Authentication and route access
 

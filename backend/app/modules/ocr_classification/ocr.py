@@ -7,6 +7,10 @@ from typing import Any, Protocol
 
 import pymupdf
 
+_RAPIDOCR_INITIALIZATION_LOCK = Lock()
+_SHARED_ENGINE_LOCK = Lock()
+_SHARED_ENGINE: "RapidOCREngine | None" = None
+
 
 @dataclass(frozen=True)
 class PageText:
@@ -29,14 +33,31 @@ class RapidOCREngine:
         self._lock = Lock()
 
     def recognize(self, image_bytes: bytes) -> tuple[str, float]:
-        from rapidocr_onnxruntime import RapidOCR
-
         if not image_bytes:
             raise ValueError("Cannot OCR an empty image")
 
         with self._lock:
             if self._engine is None:
-                self._engine = RapidOCR()
+                import cv2
+                import rapidocr_onnxruntime.utils as rapidocr_utils
+                from rapidocr_onnxruntime import RapidOCR
+
+                with _RAPIDOCR_INITIALIZATION_LOCK:
+                    cv2.setNumThreads(1)
+                    # RapidOCR does not expose ORT session thread options.
+                    original_session_options = rapidocr_utils.SessionOptions
+
+                    def bounded_session_options() -> Any:
+                        options = original_session_options()
+                        options.intra_op_num_threads = 1
+                        options.inter_op_num_threads = 1
+                        return options
+
+                    rapidocr_utils.SessionOptions = bounded_session_options
+                    try:
+                        self._engine = RapidOCR()
+                    finally:
+                        rapidocr_utils.SessionOptions = original_session_options
             result, _timings = self._engine(image_bytes)
 
         if not result:
@@ -72,11 +93,14 @@ def extract_document_pages(
                     )
                     continue
 
-                pixmap = page.get_pixmap(
+                image_bytes = page.get_pixmap(
                     matrix=pymupdf.Matrix(render_scale, render_scale),
                     alpha=False,
-                )
-                recognized_text, confidence = ocr.recognize(pixmap.tobytes("png"))
+                ).tobytes("png")
+                try:
+                    recognized_text, confidence = ocr.recognize(image_bytes)
+                finally:
+                    del image_bytes
                 pages.append(
                     PageText(
                         page_number=index,
@@ -99,3 +123,12 @@ def extract_document_pages(
             confidence=confidence,
         )
     ]
+
+
+def get_rapid_ocr_engine() -> RapidOCREngine:
+    """Lazily retain one model/session set for this application process."""
+    global _SHARED_ENGINE
+    with _SHARED_ENGINE_LOCK:
+        if _SHARED_ENGINE is None:
+            _SHARED_ENGINE = RapidOCREngine()
+        return _SHARED_ENGINE

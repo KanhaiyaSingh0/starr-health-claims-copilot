@@ -1,11 +1,16 @@
 """Claim upload, status, and document API tests."""
 
+import asyncio
 import logging
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
+from fastapi import BackgroundTasks
 from PIL import Image, ImageDraw
 
+from backend.app.api.routes import claims
+from backend.app.modules.document_ingestion.capacity import reserve_processing_slot
 from backend.app.modules.document_ingestion import processing
 
 
@@ -67,6 +72,79 @@ def test_invalid_file_type_is_rejected(client) -> None:
     assert client.get("/api/claims").json() == []
 
 
+def test_claim_upload_is_backpressured_before_persistence(client, make_pdf) -> None:
+    reservation = reserve_processing_slot()
+    assert reservation is not None
+    try:
+        response = client.post(
+            "/api/claims",
+            files=[
+                (
+                    "files",
+                    ("queued.pdf", make_pdf("Synthetic queued claim"), "application/pdf"),
+                )
+            ],
+        )
+    finally:
+        reservation.release()
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Document processing capacity is busy; retry shortly"
+    )
+    assert response.headers["retry-after"] == "5"
+    assert client.get("/api/claims").json() == []
+
+
+def test_cancelled_upload_cleans_up_previously_staged_documents(monkeypatch) -> None:
+    first_staged = SimpleNamespace(file_size=10, sha256="synthetic-hash")
+    staged_for_cleanup = []
+    store_calls = 0
+
+    async def store_upload(*args):
+        nonlocal store_calls
+        store_calls += 1
+        if store_calls == 1:
+            return first_staged
+        raise asyncio.CancelledError()
+
+    async def remove_staged_documents(staged, settings):
+        staged_for_cleanup.extend(staged)
+
+    monkeypatch.setattr(claims, "store_upload", store_upload)
+    monkeypatch.setattr(
+        claims,
+        "remove_staged_documents_async",
+        remove_staged_documents,
+    )
+    settings = SimpleNamespace(max_upload_files=2, max_total_upload_bytes=100)
+
+    async def stage_uploads():
+        await claims._stage_uploads([object(), object()], "claim-id", settings)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(stage_uploads())
+
+    assert staged_for_cleanup == [first_staged]
+
+
+def test_cancelled_claim_request_releases_processing_slot(monkeypatch) -> None:
+    async def cancel_claim(*args):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(claims, "_create_claim", cancel_claim)
+
+    async def create_claim():
+        await claims.create_claim(BackgroundTasks(), [], None, None)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(create_claim())
+
+    reservation = reserve_processing_slot()
+    assert reservation is not None
+    reservation.release()
+
+
 @pytest.mark.parametrize(
     ("image_format", "filename", "content_type"),
     [
@@ -107,10 +185,12 @@ def test_ocr_initialization_import_error_is_retried_and_logs_are_sanitized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import rapidocr_onnxruntime
+    from backend.app.modules.ocr_classification import ocr as ocr_module
 
     def fail_initialization() -> None:
         raise ImportError("libGL.so.1: cannot open shared object file")
 
+    monkeypatch.setattr(ocr_module, "_SHARED_ENGINE", None)
     monkeypatch.setattr(rapidocr_onnxruntime, "RapidOCR", fail_initialization)
     caplog.set_level(
         logging.WARNING,

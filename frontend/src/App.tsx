@@ -164,6 +164,7 @@ function App() {
       try {
         const job = await getJob(activeJobId);
         if (cancelled) return;
+        setError(null);
         setActiveJob(job);
 
         if (job.status === "ready" || job.status === "failed") {
@@ -180,11 +181,8 @@ function App() {
         timer = setTimeout(refreshJob, 900);
       } catch (requestError) {
         if (!cancelled) {
-          setError(
-            requestError instanceof Error
-              ? requestError.message
-              : "Could not retrieve processing status",
-          );
+          setError("Connection interrupted while checking processing status. Retrying…");
+          timer = setTimeout(refreshJob, 3000);
         }
       }
     };

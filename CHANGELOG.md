@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pin `rapidocr-onnxruntime` to the tested 1.2.3 API used to bound ONNX session threads; avoid a production `AttributeError` caused by a floating newer release.
 - Reuse one lazy RapidOCR/ONNX session set, cap OCR threads, release per-page image buffers, and limit claim/evaluation processing to one admitted job per process.
 - Inspect the official challenge dataset and document its inventory in `docs/dataset-inspection.md`.
 - Add SQLAlchemy persistence for claims, documents, extraction results, and processing jobs.
@@ -34,4 +35,4 @@
 - Preserve local filesystem storage for development/tests; verify policy citations against PDFs fetched from R2 and check the configured bucket in readiness.
 - Verify stored claim document sizes and hashes before OCR, validate backend references at startup, recover ambiguous commits without deleting referenced objects, offload async-path S3 operations, and bound/cache policy PDF reads.
 - Add officer sign-in and administrator user/configuration screens to the frontend.
-- Record the deployment recommendation and three-line challenge submission description; the application is not yet publicly deployed.
+- Record the public Render deployment and three-line challenge submission description; document that live OCR recovery still needs verification.

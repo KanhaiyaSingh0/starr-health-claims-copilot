@@ -98,6 +98,10 @@ def test_shared_rapidocr_engine_reuses_three_single_thread_sessions(
     import cv2
     import rapidocr_onnxruntime.utils as rapidocr_utils
 
+    # OCR thread limiting relies on this version's SessionOptions factory.
+    # Keep this check so deployment cannot silently float to an incompatible API.
+    assert callable(rapidocr_utils.SessionOptions)
+
     monkeypatch.setattr(ocr_module, "_SHARED_ENGINE", None)
     original_inference_session = rapidocr_utils.InferenceSession
     session_options = []

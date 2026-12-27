@@ -21,7 +21,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install -r requirements.txt
-RUN python -c "from io import BytesIO; import cv2, onnxruntime, pymupdf; from PIL import Image, ImageDraw; from rapidocr_onnxruntime import RapidOCR; image = Image.new('RGB', (640, 120), 'white'); ImageDraw.Draw(image).text((12, 40), 'OCR BUILD CHECK 123', fill='black'); image_bytes = BytesIO(); image.save(image_bytes, format='PNG'); result, _ = RapidOCR()(image_bytes.getvalue()); assert result and any('CHECK' in str(item[1]).upper() for item in result if len(item) > 1), 'RapidOCR synthetic OCR failed; verify the locally bundled model files and OCR runtime'"
+RUN python -c "from io import BytesIO; import cv2, importlib.metadata, onnxruntime, pymupdf; from PIL import Image, ImageDraw; import rapidocr_onnxruntime.utils as rapidocr_utils; from rapidocr_onnxruntime import RapidOCR; assert importlib.metadata.version('rapidocr-onnxruntime') == '1.2.3'; assert callable(rapidocr_utils.SessionOptions); image = Image.new('RGB', (640, 120), 'white'); ImageDraw.Draw(image).text((12, 40), 'OCR BUILD CHECK 123', fill='black'); image_bytes = BytesIO(); image.save(image_bytes, format='PNG'); result, _ = RapidOCR()(image_bytes.getvalue()); assert result and any('CHECK' in str(item[1]).upper() for item in result if len(item) > 1), 'RapidOCR synthetic OCR failed; verify the locally bundled model files and OCR runtime'"
 COPY backend/ ./backend/
 COPY --from=frontend-build /build/frontend/dist ./frontend/dist/
 COPY docker-entrypoint.sh ./

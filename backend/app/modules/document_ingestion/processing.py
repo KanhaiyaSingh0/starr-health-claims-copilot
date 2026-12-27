@@ -340,3 +340,61 @@ def process_job(job_id: str, settings: Settings) -> None:
                 if failed_claim is not None:
                     failed_claim.status = "failed"
                 session.commit()
+
+
+def recover_interrupted_processing_jobs(settings: Settings) -> int:
+    """Return unfinished database jobs to the queue after a process restart.
+
+    Processing runs in the web process, so a deployment or instance restart can
+    stop a worker between database commits. The job and document rows are the
+    durable queue; reset in-flight state so the startup worker can resume it.
+    """
+    factory = get_session_factory(settings.database_url)
+    with factory() as session:
+        jobs = list(
+            session.scalars(
+                select(ProcessingJob).where(
+                    ProcessingJob.status.in_(("queued", "processing"))
+                )
+            )
+        )
+        recovered = 0
+        for job in jobs:
+            claim = session.get(Claim, job.claim_id)
+            if claim is None:
+                job.status = "failed"
+                job.error_message = "Claim not found for processing job"
+                job.progress = 100
+                continue
+
+            documents = list(
+                session.scalars(
+                    select(Document).where(Document.claim_id == claim.id)
+                )
+            )
+            job.status = "queued"
+            job.progress = 0
+            job.processed_documents = 0
+            job.error_message = None
+            job.errors = []
+            claim.status = "queued"
+            for document in documents:
+                document.status = "queued"
+                document.error_message = None
+            recovered += 1
+
+        if jobs:
+            session.commit()
+        return recovered
+
+
+def next_queued_processing_job_id(settings: Settings) -> str | None:
+    """Return the oldest persisted job waiting for the single worker."""
+    factory = get_session_factory(settings.database_url)
+    with factory() as session:
+        return session.scalar(
+            select(ProcessingJob.id)
+            .where(ProcessingJob.status == "queued")
+            .order_by(ProcessingJob.created_at, ProcessingJob.id)
+            .limit(1)
+        )

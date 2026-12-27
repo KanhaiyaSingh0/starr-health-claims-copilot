@@ -1,5 +1,6 @@
 """FastAPI application factory and composition root."""
 
+import asyncio
 from contextlib import asynccontextmanager
 import logging
 import secrets
@@ -24,8 +25,43 @@ from backend.app.core.auth import LoginFailureLimiter, bootstrap_configured_user
 from backend.app.db.session import get_engine, get_session_factory, initialize_database
 from backend.app.modules.core_system.service import recover_interrupted_submissions
 from backend.app.modules.core_system.soap_client import CoreSoapClient
+from backend.app.modules.document_ingestion.capacity import reserve_processing_slot
+from backend.app.modules.document_ingestion.processing import (
+    next_queued_processing_job_id,
+    process_job,
+    recover_interrupted_processing_jobs,
+)
 
 logger = logging.getLogger(__name__)
+
+
+async def _process_persisted_claim_queue(settings: Settings) -> None:
+    """Resume persisted claim jobs sequentially while the service is running."""
+    while True:
+        reservation = reserve_processing_slot()
+        if reservation is None:
+            await asyncio.sleep(1)
+            continue
+
+        job_id: str | None = None
+        try:
+            job_id = await asyncio.to_thread(next_queued_processing_job_id, settings)
+            if job_id is not None:
+                logger.info(
+                    "persisted_claim_processing_started",
+                    extra={"job_id": job_id},
+                )
+                await asyncio.to_thread(process_job, job_id, settings)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("persisted_claim_queue_worker_failed")
+            await asyncio.sleep(5)
+        finally:
+            reservation.release()
+
+        if job_id is None:
+            await asyncio.sleep(1)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -51,11 +87,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )() as database_session:
             bootstrap_configured_users(database_session, application.state.settings)
             recover_interrupted_submissions(database_session)
+        processing_worker: asyncio.Task[None] | None = None
+        if application.state.settings.app_environment == "production":
+            recovered_jobs = recover_interrupted_processing_jobs(
+                application.state.settings
+            )
+            if recovered_jobs:
+                logger.warning(
+                    "claim_processing_jobs_recovered_after_restart",
+                    extra={"job_count": recovered_jobs},
+                )
+            processing_worker = asyncio.create_task(
+                _process_persisted_claim_queue(application.state.settings),
+                name="persisted-claim-processing-worker",
+            )
         application.state.ready = True
         try:
             yield
         finally:
             application.state.ready = False
+            if processing_worker is not None:
+                processing_worker.cancel()
+                try:
+                    await processing_worker
+                except asyncio.CancelledError:
+                    pass
             core_client.close()
 
     production = resolved_settings.app_environment == "production"

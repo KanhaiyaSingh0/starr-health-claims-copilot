@@ -1,15 +1,20 @@
 """Page text extraction with native PDF text and local RapidOCR fallback."""
 
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
 
 import pymupdf
+import numpy as np
+from PIL import Image
 
 _RAPIDOCR_INITIALIZATION_LOCK = Lock()
 _SHARED_ENGINE_LOCK = Lock()
 _SHARED_ENGINE: "RapidOCREngine | None" = None
+_MAX_OCR_IMAGE_SIDE = 1600
+_MAX_OCR_IMAGE_PIXELS = 20_000_000
 
 
 @dataclass(frozen=True)
@@ -36,6 +41,16 @@ class RapidOCREngine:
         if not image_bytes:
             raise ValueError("Cannot OCR an empty image")
 
+        # Bound decoded image memory before passing it to RapidOCR. Upload byte
+        # limits do not bound decoded pixel memory for large scans.
+        with Image.open(BytesIO(image_bytes)) as source:
+            width, height = source.size
+            if width * height > _MAX_OCR_IMAGE_PIXELS:
+                raise ValueError("Image exceeds the 20 megapixel OCR limit")
+            source.draft("RGB", (_MAX_OCR_IMAGE_SIDE, _MAX_OCR_IMAGE_SIDE))
+            source.thumbnail((_MAX_OCR_IMAGE_SIDE, _MAX_OCR_IMAGE_SIDE))
+            image = source.convert("RGB")
+
         with self._lock:
             if self._engine is None:
                 import cv2
@@ -55,10 +70,19 @@ class RapidOCREngine:
 
                     rapidocr_utils.SessionOptions = bounded_session_options
                     try:
-                        self._engine = RapidOCR()
+                        self._engine = RapidOCR(
+                            det_model_path=None,
+                            det_limit_side_len=736,
+                            det_limit_type="min",
+                            cls_model_path=None,
+                            cls_batch_num=1,
+                            rec_model_path=None,
+                            rec_batch_num=1,
+                        )
                     finally:
                         rapidocr_utils.SessionOptions = original_session_options
-            result, _timings = self._engine(image_bytes)
+            result, _timings = self._engine(np.asarray(image))
+        image.close()
 
         if not result:
             return "", 0.0
@@ -73,7 +97,7 @@ class RapidOCREngine:
 def extract_document_pages(
     path: Path,
     ocr: OCRAdapter,
-    render_scale: float = 2.0,
+    render_scale: float = 1.25,
 ) -> list[PageText]:
     """Extract page-level text, distinguishing native PDF text from OCR."""
     suffix = path.suffix.lower()

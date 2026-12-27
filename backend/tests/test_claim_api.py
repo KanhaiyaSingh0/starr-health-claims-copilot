@@ -224,7 +224,7 @@ def test_ocr_initialization_import_error_is_retried_and_logs_are_sanitized(
     import rapidocr_onnxruntime
     from backend.app.modules.ocr_classification import ocr as ocr_module
 
-    def fail_initialization() -> None:
+    def fail_initialization(**_options: object) -> None:
         raise ImportError("libGL.so.1: cannot open shared object file")
 
     monkeypatch.setattr(ocr_module, "_SHARED_ENGINE", None)
